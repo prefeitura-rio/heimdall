@@ -150,6 +150,26 @@
     },
     {
       "method": "PUT",
+      "path": "/go/api/v1/empregabilidade/vagas/{id}/discontinue",
+      "same_as": {
+        "method": "PUT",
+        "path": "/go/api/v1/empregabilidade/vagas/{id}"
+      },
+      "description": "Descontinua uma vaga (mesma ação da edição da vaga; a propriedade da vaga é conferida no go-api)",
+      "source": "DEV-861"
+    },
+    {
+      "method": "PUT",
+      "path": "/go/api/v1/empregabilidade/vagas/{id}/freeze",
+      "same_as": {
+        "method": "PUT",
+        "path": "/go/api/v1/empregabilidade/vagas/{id}"
+      },
+      "description": "Congela uma vaga (mesma ação da edição da vaga; a propriedade da vaga é conferida no go-api)",
+      "source": "DEV-861"
+    },
+    {
+      "method": "PUT",
       "path": "/go/api/v1/empregabilidade/vagas/{id}/idiomas-requisito",
       "same_as": {
         "method": "PUT",
@@ -157,6 +177,46 @@
       },
       "description": "Grava os idiomas exigidos de uma vaga (mesma ação da edição da vaga; a propriedade da vaga é conferida no go-api)",
       "source": "DEV-748"
+    },
+    {
+      "method": "PUT",
+      "path": "/go/api/v1/empregabilidade/vagas/{id}/reactivate",
+      "same_as": {
+        "method": "PUT",
+        "path": "/go/api/v1/empregabilidade/vagas/{id}"
+      },
+      "description": "Reativa uma vaga (mesma ação da edição da vaga; a propriedade da vaga é conferida no go-api)",
+      "source": "DEV-861"
+    },
+    {
+      "method": "PUT",
+      "path": "/go/api/v1/empregabilidade/vagas/{id}/send-to-approval",
+      "same_as": {
+        "method": "PUT",
+        "path": "/go/api/v1/empregabilidade/vagas/{id}"
+      },
+      "description": "Envia uma vaga para aprovação (mesma ação da edição da vaga; a propriedade da vaga é conferida no go-api)",
+      "source": "DEV-861"
+    },
+    {
+      "method": "PUT",
+      "path": "/go/api/v1/empregabilidade/vagas/{id}/send-to-draft",
+      "same_as": {
+        "method": "PUT",
+        "path": "/go/api/v1/empregabilidade/vagas/{id}"
+      },
+      "description": "Devolve uma vaga para rascunho (mesma ação da edição da vaga; a propriedade da vaga é conferida no go-api)",
+      "source": "DEV-861"
+    },
+    {
+      "method": "PUT",
+      "path": "/go/api/v1/empregabilidade/vagas/{id}/unfreeze",
+      "same_as": {
+        "method": "PUT",
+        "path": "/go/api/v1/empregabilidade/vagas/{id}"
+      },
+      "description": "Descongela uma vaga (mesma ação da edição da vaga; a propriedade da vaga é conferida no go-api)",
+      "source": "DEV-861"
     },
     {
       "method": "GET",
