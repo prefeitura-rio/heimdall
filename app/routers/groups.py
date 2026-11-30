@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.common.authz import forbidden, require_admin_permission
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.models import User
@@ -18,6 +19,11 @@ from app.services.user import UserService
 
 router = APIRouter()
 
+# Group names: one pattern and one human-readable rule, shared by the request
+# model and the endpoint documentation so they cannot drift apart (DEV-849).
+GROUP_NAME_PATTERN = "^[a-z0-9_:]+$"
+GROUP_NAME_RULE = "lowercase letters, numbers, underscores, and colons only"
+
 
 # Pydantic models for request/response
 class GroupCreateRequest(BaseModel):
@@ -25,11 +31,11 @@ class GroupCreateRequest(BaseModel):
 
     name: str = Field(
         ...,
-        description="Unique name for the group (lowercase letters, numbers, underscores, and colons only)",
+        description=f"Unique name for the group ({GROUP_NAME_RULE})",
         example="engineering_team:backend",
         min_length=1,
         max_length=100,
-        pattern="^[a-z0-9_:]+$"
+        pattern=GROUP_NAME_PATTERN
     )
     description: str = Field(
         ...,
@@ -94,14 +100,14 @@ class GroupResponse(BaseModel):
     status_code=status.HTTP_201_CREATED,
     response_model=GroupResponse,
     summary="Create a new group",
-    description="""
+    description=f"""
 Create a new group in the system.
 
 **Authorization Required**: Users must have permission to create groups via Cerbos policies.
 
 **Notes**:
 - Group names must be unique across the system
-- Names can only contain alphanumeric characters, hyphens, and underscores
+- Names may contain {GROUP_NAME_RULE} (e.g., `engineering_team:backend`)
 - The creating user becomes the group owner
 - Group creation is audited and logged
 
@@ -196,9 +202,14 @@ async def create_group(
     )
 
     if not can_create:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+        raise forbidden(
+            db,
+            current_user,
+            operation="create_group",
             detail=f"Permission denied to create group '{group_data.name}'",
+            target_type="group",
+            target_id=f"group:{group_data.name}",
+            request_payload=group_data.model_dump(),
         )
 
     # Create the group
@@ -234,7 +245,9 @@ List all groups in the system with optional filtering.
 
 **Filtering**: Use the `prefix` query parameter to filter groups by name prefix.
 
-**Authorization**: All authenticated users can list groups.
+**Authorization**: Requires admin privileges to list groups. The authorization
+gateway (Istio ext_authz + Cerbos) denies any other authenticated user with 403,
+and the `heimdall:group:list` permission is checked in Cerbos before any read.
 
 **Performance**: Results are cached for optimal performance. Large result sets
 may be paginated in future versions.
@@ -278,6 +291,9 @@ may be paginated in future versions.
                 }
             }
         },
+        403: {
+            "description": "Forbidden - Insufficient permissions to list groups (admin only)",
+        },
         500: {
             "description": "Internal server error",
             "content": {
@@ -298,10 +314,22 @@ async def list_groups(
             example="eng"
         )
     ] = None,
-    _current_user: Annotated[User, Depends(get_current_user)] = None,
+    current_user: Annotated[User, Depends(get_current_user)] = None,
     db: Annotated[Session, Depends(get_db)] = None,
     group_service: Annotated[GroupService, Depends(lambda: GroupService())] = None,
+    user_service: Annotated[UserService, Depends(lambda: UserService())] = None,
+    cerbos_service: Annotated[CerbosService, Depends(lambda: CerbosService())] = None,
 ):
+    require_admin_permission(
+        db,
+        current_user,
+        user_service,
+        cerbos_service,
+        action="group:list",
+        resource_type="group",
+        operation="list_groups",
+        detail="Permission denied to list groups",
+    )
     groups = group_service.list_groups(db=db, prefix=prefix)
 
     return [
@@ -408,9 +436,14 @@ async def delete_group(
     )
 
     if not can_delete:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+        raise forbidden(
+            db,
+            current_user,
+            operation="delete_group",
             detail=f"Permission denied to delete group '{group_name}'",
+            target_type="group",
+            target_id=f"group:{group_name}",
+            request_payload={"group_name": group_name},
         )
 
     # Delete the group with cascading cleanup
