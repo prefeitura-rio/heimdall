@@ -107,7 +107,7 @@ Create a new group in the system.
 
 **Notes**:
 - Group names must be unique across the system
-- Names can only contain {GROUP_NAME_RULE} (e.g., `engineering_team:backend`)
+- Names may contain {GROUP_NAME_RULE} (e.g., `engineering_team:backend`)
 - The creating user becomes the group owner
 - Group creation is audited and logged
 

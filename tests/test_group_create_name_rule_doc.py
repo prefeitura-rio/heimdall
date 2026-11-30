@@ -24,7 +24,7 @@ def _create_group_operation() -> dict:
 
 
 def _name_note(description: str) -> str:
-    notes = [line for line in description.splitlines() if line.startswith("- Names can only contain")]
+    notes = [line for line in description.splitlines() if line.startswith("- Names may contain")]
     assert len(notes) == 1, description
     return notes[0]
 
