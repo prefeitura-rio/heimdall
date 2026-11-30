@@ -36,6 +36,19 @@ WRITE_ACTION = "synthetic:catalog:write"
 CITIZEN_ACTION = "authenticated"
 OTHER_ACTION = "synthetic:other"
 VAGA_ACTION = "synthetic:vaga:edit"
+PUBLISH_ACTION = "synthetic:vaga:publish"
+
+# DEV-861: status transitions of a vacancy in the go-api (routes_emp.go), all
+# behind vagaAuth + vagaOwnership like the edition of the vacancy.
+VAGA_PATH = "/go/api/v1/empregabilidade/vagas/{id}"
+VAGA_TRANSITIONS = (
+    "discontinue",
+    "freeze",
+    "reactivate",
+    "send-to-approval",
+    "send-to-draft",
+    "unfreeze",
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -224,7 +237,7 @@ def test_versioned_file_covers_the_four_cases_of_the_issue():
             entries[("POST", f"/go/api/v1/typesense/{kind}/search")].action == "public"
         )
 
-    assert len(spec.mappings) == 36
+    assert len(spec.mappings) == 42
     assert spec.remove == []
 
 
@@ -259,7 +272,7 @@ def test_plan_on_staging_like_db_shows_what_enters_and_changes(staging_like):
     assert creates[("DELETE", "/go/api/v1/instituicoes/([^/]+)$")] == WRITE_ACTION
     assert creates[("GET", "/go/api/v1/instituicoes$")] == "public"
     assert creates[("POST", "/go/api/v1/typesense/cursos/search$")] == "public"
-    assert len(creates) == 24
+    assert len(creates) == 30
     assert updates[("GET", "/go/api/v1/empregabilidade/tipos-pcd/([^/]+)$")] == (
         CITIZEN_ACTION,
         "public",
@@ -348,11 +361,13 @@ def test_versioned_file_maps_idiomas_listing_and_vaga_idiomas_requisito():
         "/go/api/v1/empregabilidade/vagas/{id}",
     )
     assert requisito.source == "DEV-748"
-    # The only vacancy route in the file: the edition of the vacancy itself and
-    # the ownership check (vagaAuth, vagaOwnership) stay with the go-api.
+    # The only vacancy routes in the file are sub-routes of a vacancy taking
+    # the action of its edition (DEV-748, DEV-861): the edition of the vacancy
+    # itself and the ownership check (vagaAuth, vagaOwnership) stay with the
+    # go-api.
     assert {(e.method, e.path) for e in spec.mappings if "/vagas" in e.path} == {
         ("PUT", "/go/api/v1/empregabilidade/vagas/{id}/idiomas-requisito")
-    }
+    } | {("PUT", f"{VAGA_PATH}/{t}") for t in VAGA_TRANSITIONS}
 
 
 def test_apply_makes_idiomas_listing_public_and_maps_vaga_idiomas_requisito(
@@ -428,6 +443,114 @@ def test_vaga_idiomas_requisito_without_the_vaga_mapping_aborts_before_any_write
     before = _actions_by_key(db)
     assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_PLAN_ERRORS
     assert _actions_by_key(db) == before
+
+
+def test_versioned_file_maps_the_vaga_status_transitions_like_the_edition():
+    spec = load_mapping_file(REPO_FILE)
+    entries = {(e.method, e.path): e for e in spec.mappings}
+    for transition in VAGA_TRANSITIONS:
+        entry = entries[("PUT", f"{VAGA_PATH}/{transition}")]
+        assert entry.action is None
+        assert entry.same_as is not None
+        assert (entry.same_as.method, entry.same_as.path) == ("PUT", VAGA_PATH)
+        assert entry.source == "DEV-861"
+    # publish is already mapped on staging: the file does not redeclare it.
+    assert ("PUT", f"{VAGA_PATH}/publish") not in entries
+
+
+def test_apply_maps_the_vaga_status_transitions_to_the_edition_action(
+    staging_like, engine, service
+):
+    db = staging_like
+    go = "/go/api/v1/empregabilidade"
+    _mapping(db, "PUT", f"{go}/vagas/([^/]+)/publish$", PUBLISH_ACTION)
+    plan = build_plan(db, load_mapping_file(REPO_FILE))
+    assert plan.errors == []
+    changes = {
+        (c.method, c.path_pattern): (c.kind, c.old_action_name, c.action_name)
+        for c in plan.changes
+    }
+    for transition in VAGA_TRANSITIONS:
+        assert changes[("PUT", f"{go}/vagas/([^/]+)/{transition}$")] == (
+            ChangeKind.CREATE,
+            None,
+            VAGA_ACTION,
+        )
+
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
+    after = _actions_by_key(db)
+    for transition in VAGA_TRANSITIONS:
+        assert after[("PUT", f"{go}/vagas/([^/]+)/{transition}$")] == VAGA_ACTION
+    assert after[("PUT", f"{go}/vagas/([^/]+)$")] == VAGA_ACTION
+    assert after[("PUT", f"{go}/vagas/([^/]+)/publish$")] == PUBLISH_ACTION
+
+    def edge(method, path):
+        return {
+            e.action.name
+            for e in db.query(Endpoint).filter(Endpoint.method == method).all()
+            if re.search(convert_pattern_to_regex(e.path_pattern), path)
+        }
+
+    vaga = f"{go}/vagas/00000000-0000-0000-0000-000000000000"
+    for transition in VAGA_TRANSITIONS:
+        assert edge("PUT", f"{vaga}/{transition}") == {VAGA_ACTION}
+        # Only the PUT is mapped: other methods still have no mapping.
+        assert edge("POST", f"{vaga}/{transition}") == set()
+        assert edge("DELETE", f"{vaga}/{transition}") == set()
+    assert edge("PUT", vaga) == {VAGA_ACTION}
+    assert edge("PUT", f"{vaga}/publish") == {PUBLISH_ACTION}
+    assert edge("PUT", f"{vaga}/archive") == set()
+    assert edge("PUT", f"{vaga}/freeze/extra") == set()
+
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
+    assert _actions_by_key(db) == after
+
+
+def test_vaga_status_transitions_without_the_vaga_mapping_abort_before_any_write(
+    staging_like, engine, service
+):
+    # The transitions take the action of the edition of the vacancy: if that
+    # route has no mapping, the sync must not guess one, and nothing is written.
+    db = staging_like
+    db.query(Endpoint).filter(
+        Endpoint.method == "PUT",
+        Endpoint.path_pattern == "/go/api/v1/empregabilidade/vagas/([^/]+)$",
+    ).delete()
+    db.commit()
+    plan = build_plan(db, load_mapping_file(REPO_FILE))
+    for transition in VAGA_TRANSITIONS:
+        assert any(
+            f"/vagas/{{id}}/{transition}" in e and "no mapping for that route" in e
+            for e in plan.errors
+        )
+    before = _actions_by_key(db)
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_PLAN_ERRORS
+    assert _actions_by_key(db) == before
+
+
+def test_vaga_transition_already_mapped_to_another_action_is_aligned(
+    staging_like, engine, service
+):
+    # A transition mapped by hand to another action is realigned to the
+    # edition of the vacancy, and only that route changes.
+    db = staging_like
+    go = "/go/api/v1/empregabilidade"
+    _mapping(db, "PUT", f"{go}/vagas/([^/]+)/freeze$", OTHER_ACTION)
+    plan = build_plan(db, load_mapping_file(REPO_FILE))
+    assert plan.errors == []
+    changes = {
+        (c.method, c.path_pattern): (c.kind, c.old_action_name, c.action_name)
+        for c in plan.changes
+    }
+    assert changes[("PUT", f"{go}/vagas/([^/]+)/freeze$")] == (
+        ChangeKind.UPDATE,
+        OTHER_ACTION,
+        VAGA_ACTION,
+    )
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
+    after = _actions_by_key(db)
+    assert after[("PUT", f"{go}/vagas/([^/]+)/freeze$")] == VAGA_ACTION
+    assert after[("GET", "/rmi/v1/citizen/([^/]+)$")] == OTHER_ACTION
 
 
 def test_versioned_file_makes_the_zonas_catalog_public():
@@ -726,7 +849,7 @@ def test_apply_is_idempotent_and_leaves_other_mappings_alone(
     capsys.readouterr()
     assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
     out = capsys.readouterr().out
-    assert "0 to create, 0 to update, 0 to delete, 36 unchanged" in out
+    assert "0 to create, 0 to update, 0 to delete, 42 unchanged" in out
     assert "No changes to apply." in out
     assert db.query(Endpoint).count() == count
 
@@ -737,7 +860,7 @@ def test_plan_command_never_writes(staging_like, engine, service, capsys):
     assert run("plan", str(REPO_FILE), db, engine, service) == EXIT_OK
     assert _actions_by_key(db) == before
     out = capsys.readouterr().out
-    assert "24 to create, 13 to update, 0 to delete" in out
+    assert "30 to create, 13 to update, 0 to delete" in out
     assert "Dry run (plan): nothing was written." in out
     service.redis_mapping_service.store_mapping.assert_not_called()
 
