@@ -19,6 +19,11 @@ from app.services.user import UserService
 
 router = APIRouter()
 
+# Group names: one pattern and one human-readable rule, shared by the request
+# model and the endpoint documentation so they cannot drift apart (DEV-849).
+GROUP_NAME_PATTERN = "^[a-z0-9_:]+$"
+GROUP_NAME_RULE = "lowercase letters, numbers, underscores, and colons only"
+
 
 # Pydantic models for request/response
 class GroupCreateRequest(BaseModel):
@@ -26,11 +31,11 @@ class GroupCreateRequest(BaseModel):
 
     name: str = Field(
         ...,
-        description="Unique name for the group (lowercase letters, numbers, underscores, and colons only)",
+        description=f"Unique name for the group ({GROUP_NAME_RULE})",
         example="engineering_team:backend",
         min_length=1,
         max_length=100,
-        pattern="^[a-z0-9_:]+$"
+        pattern=GROUP_NAME_PATTERN
     )
     description: str = Field(
         ...,
@@ -95,14 +100,14 @@ class GroupResponse(BaseModel):
     status_code=status.HTTP_201_CREATED,
     response_model=GroupResponse,
     summary="Create a new group",
-    description="""
+    description=f"""
 Create a new group in the system.
 
 **Authorization Required**: Users must have permission to create groups via Cerbos policies.
 
 **Notes**:
 - Group names must be unique across the system
-- Names can only contain alphanumeric characters, hyphens, and underscores
+- Names can only contain {GROUP_NAME_RULE} (e.g., `engineering_team:backend`)
 - The creating user becomes the group owner
 - Group creation is audited and logged
 
