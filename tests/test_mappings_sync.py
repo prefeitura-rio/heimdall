@@ -994,15 +994,24 @@ RMI_DEV_796_ROUTES = (
 # OPS-375: the Salesforce webhook. The RMI checks the Keycloak JWT and the
 # Salesforce client (azp) itself; the edge only needs a valid JWT.
 RMI_WEBHOOK_ROUTES = {("POST", f"{RMI}/webhooks/salesforce/cidadao")}
+# DEV-855: correcting and removing a self-declared pet (RequireOwnCPF in the
+# RMI) -> the citizen action of the pets, like the GET of the same path.
+RMI_PET_ROUTES = {
+    ("PATCH", f"{RMI}/citizen/{{cpf}}/pets/{{pet_id}}"),
+    ("DELETE", f"{RMI}/citizen/{{cpf}}/pets/{{pet_id}}"),
+}
 RMI_MOBILITY_ROUTES = RMI_CITIZEN_ROUTES | RMI_CATALOG_ROUTES | set(RMI_ADMIN_ROUTES)
 RMI_ALL_ADMIN_ROUTES = {**RMI_ADMIN_ROUTES, **RMI_CPF_SECRETARIA_ADMIN_ROUTES}
 RMI_FILE_ENTRIES = (
-    len(RMI_MOBILITY_ROUTES) + len(RMI_DEV_796_ROUTES) + len(RMI_WEBHOOK_ROUTES)
+    len(RMI_MOBILITY_ROUTES)
+    + len(RMI_DEV_796_ROUTES)
+    + len(RMI_WEBHOOK_ROUTES)
+    + len(RMI_PET_ROUTES)
 )
 
 
 def _expected_rmi_action(method, path):
-    if (method, path) in RMI_CITIZEN_ROUTES | RMI_OWN_CPF_ROUTES:
+    if (method, path) in RMI_CITIZEN_ROUTES | RMI_OWN_CPF_ROUTES | RMI_PET_ROUTES:
         return RMI_CITIZEN_ACTION
     if (method, path) in (
         RMI_CATALOG_ROUTES | RMI_AUTHENTICATED_ROUTES | RMI_WEBHOOK_ROUTES
@@ -1062,8 +1071,10 @@ def test_app_rmi_file_maps_the_mobility_routes_of_the_issue():
     assert spec.path_prefix == "/rmi/v1/"
     assert spec.remove == []
     entries = {(e.method, e.path): e for e in spec.mappings}
-    assert set(entries) == RMI_MOBILITY_ROUTES | RMI_DEV_796_ROUTES | RMI_WEBHOOK_ROUTES
-    assert len(spec.mappings) == RMI_FILE_ENTRIES == 33
+    assert set(entries) == (
+        RMI_MOBILITY_ROUTES | RMI_DEV_796_ROUTES | RMI_WEBHOOK_ROUTES | RMI_PET_ROUTES
+    )
+    assert len(spec.mappings) == RMI_FILE_ENTRIES == 35
 
     for key in RMI_CITIZEN_ROUTES:
         ref = entries[key].same_as
@@ -1230,6 +1241,49 @@ def test_apply_makes_the_salesforce_webhook_resolve_to_authenticated_at_the_edge
     assert _resolves_at_edge(db, "POST", f"{webhook}/x") == set()
     assert _resolves_at_edge(db, "POST", f"{RMI}/webhooks/salesforce") == set()
     assert _resolves_at_edge(db, "POST", f"{RMI}/webhooks/salesforce/outro") == set()
+
+
+def test_app_rmi_file_maps_patch_and_delete_of_a_pet_like_its_get():
+    spec = load_mapping_file(RMI_FILE)
+    entries = {(e.method, e.path): e for e in spec.mappings}
+    for key in RMI_PET_ROUTES:
+        # The citizen action of the pets (RequireOwnCPF in the RMI), never an
+        # explicit action: neither public nor just "authenticated".
+        assert entries[key].action is None, key
+        ref = entries[key].same_as
+        assert ref is not None, key
+        assert (ref.method, ref.path) == ("GET", f"{RMI}/citizen/{{cpf}}/pets")
+        assert entries[key].source == "DEV-855", key
+    # Only PATCH and DELETE of a pet: its GET and the list stay in the database.
+    assert {
+        key for key in entries if key[1].startswith(f"{RMI}/citizen/{{cpf}}/pets")
+    } == RMI_PET_ROUTES
+
+
+def test_apply_makes_patch_and_delete_of_a_pet_resolve_at_the_edge(
+    rmi_staging_like, engine, service
+):
+    db = rmi_staging_like
+    cpf = "00000000000"
+    pet = f"{RMI}/citizen/{cpf}/pets/p1"
+    # The issue: no stored pattern resolves them (no action mapping found),
+    # while the GET of the same path already resolves to the citizen action.
+    for method in ("PATCH", "DELETE"):
+        assert _resolves_at_edge(db, method, pet) == set(), method
+    assert _resolves_at_edge(db, "GET", pet) == {RMI_CITIZEN_ACTION}
+
+    assert run("apply", str(RMI_FILE), db, engine, service) == EXIT_OK
+
+    # Same action as the GET of the pet, and nothing else matches.
+    for method in ("GET", "PATCH", "DELETE"):
+        assert _resolves_at_edge(db, method, pet) == {RMI_CITIZEN_ACTION}, method
+    # Only the declared verbs and the exact path are mapped.
+    assert _resolves_at_edge(db, "PUT", pet) == set()
+    assert _resolves_at_edge(db, "POST", pet) == set()
+    for method in ("PATCH", "DELETE"):
+        assert _resolves_at_edge(db, method, f"{RMI}/citizen/{cpf}/pets") == set()
+        assert _resolves_at_edge(db, method, f"{pet}/x") == set()
+        assert _resolves_at_edge(db, method, f"{RMI}/citizen/{cpf}/pets/") == set()
 
 
 def test_app_rmi_alias_without_prefix_follows_the_declared_action(rmi_staging_like):

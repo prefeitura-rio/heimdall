@@ -4,6 +4,26 @@
   "path_prefix": "/rmi/v1/",
   "mappings": [
     {
+      "method": "PATCH",
+      "path": "/rmi/v1/citizen/{cpf}/pets/{pet_id}",
+      "same_as": {
+        "method": "GET",
+        "path": "/rmi/v1/citizen/{cpf}/pets"
+      },
+      "description": "Corrige um pet autodeclarado do próprio cidadão",
+      "source": "DEV-855"
+    },
+    {
+      "method": "DELETE",
+      "path": "/rmi/v1/citizen/{cpf}/pets/{pet_id}",
+      "same_as": {
+        "method": "GET",
+        "path": "/rmi/v1/citizen/{cpf}/pets"
+      },
+      "description": "Remove um pet autodeclarado do próprio cidadão",
+      "source": "DEV-855"
+    },
+    {
       "method": "GET",
       "path": "/rmi/v1/citizen/{cpf}/vehicles",
       "same_as": {
