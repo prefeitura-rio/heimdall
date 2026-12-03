@@ -48,7 +48,7 @@ spec:
           command: ["uv", "run", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
           env:
             - name: JWT_ISSUER
-              value: "https://auth-idriohom.apps.rio.gov.br/auth/realms/idrio_cidadao"
+              value: "https://id-staging.rio.gov.br/realms/rio"
             - name: ENABLE_BACKGROUND_TASKS
               value: "false"
           envFrom:
@@ -114,7 +114,7 @@ spec:
           command: ["uv", "run", "python", "-m", "app.background_tasks"]
           env:
             - name: JWT_ISSUER
-              value: "https://auth-idriohom.apps.rio.gov.br/auth/realms/idrio_cidadao"
+              value: "https://id-staging.rio.gov.br/realms/rio"
           envFrom:
             - secretRef:
                 name: heimdall-admin-secrets
