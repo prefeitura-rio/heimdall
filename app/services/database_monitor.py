@@ -1,20 +1,80 @@
 """
 Database performance monitoring service for Heimdall Admin Service.
-Tracks query performance, slow queries, and database health metrics.
+Tracks query performance and logs slow queries.
 """
 
+import re
 import time
-from collections.abc import Generator
-from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import event, text
+from sqlalchemy import event
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
 
 from app.logging_config import get_structured_logger
 
 logger = get_structured_logger(__name__)
+
+_LITERAL_MARKER = "'***'"
+_COMMENT_MARKER = "/* *** */"
+
+# The pieces of a SQL statement that can hold a value, matched left to right so
+# a quote inside one never shifts the next: a quoted identifier ("..."), kept
+# as it is; a comment (-- to the end of the line, or /* ... */, which nests in
+# PostgreSQL), masked; and a literal value, masked: a dollar-quoted string
+# ($$...$$ or $tag$...$tag$), an escape string (E'...', where \' escapes a
+# quote) or a standard string ('...', where only a doubled '' escapes a quote
+# and a backslash is a plain character). A literal or comment never closed (the
+# statement was cut short) runs to the end; an identifier never closed is not
+# one, so the scan goes on past its quote. As in PostgreSQL, a tag or an
+# identifier takes an ASCII letter, an underscore or any non-ASCII character,
+# and a $ or E right after an identifier is part of it, never the start of a
+# literal.
+_IDENTIFIER_START = "A-Za-z_\\x80-\\U0010ffff"
+_IDENTIFIER_CHAR = _IDENTIFIER_START + "0-9"
+_SQL_TOKEN = re.compile(
+    r'(?P<identifier>"(?:[^"]|"")*")'
+    r"|(?P<line_comment>--[^\n]*)"
+    r"|(?P<block_comment>/\*)"
+    rf"|(?<![{_IDENTIFIER_CHAR}$])\$"
+    rf"(?P<tag>[{_IDENTIFIER_START}][{_IDENTIFIER_CHAR}]*)?\$"
+    r".*?(?:\$(?(tag)(?P=tag))\$|\Z)"
+    rf"|(?<![{_IDENTIFIER_CHAR}$])[Ee]'(?:[^'\\]|\\.|'')*(?:'|\Z)"
+    r"|'(?:[^']|'')*(?:'|\Z)",
+    re.DOTALL,
+)
+_BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
+
+
+def _block_comment_end(statement: str, start: int) -> int:
+    """End of the (possibly nested) block comment opened at ``start``."""
+    depth = 1
+    for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(statement, start + 2):
+        depth += 1 if delimiter.group() == "/*" else -1
+        if depth == 0:
+            return delimiter.end()
+    return len(statement)
+
+
+def _mask_sql_values(statement: str) -> str:
+    """Replace every literal and comment of ``statement`` by a marker."""
+    pieces: list[str] = []
+    position = 0
+    while (match := _SQL_TOKEN.search(statement, position)) is not None:
+        pieces.append(statement[position : match.start()])
+        if match.group("identifier") is not None:
+            pieces.append(match.group("identifier"))
+            position = match.end()
+        elif match.group("block_comment") is not None:
+            pieces.append(_COMMENT_MARKER)
+            position = _block_comment_end(statement, match.start())
+        elif match.group("line_comment") is not None:
+            pieces.append(_COMMENT_MARKER)
+            position = match.end()
+        else:
+            pieces.append(_LITERAL_MARKER)
+            position = match.end()
+    pieces.append(statement[position:])
+    return "".join(pieces)
 
 
 class DatabaseMonitor:
@@ -87,8 +147,13 @@ class DatabaseMonitor:
             )
 
     def _sanitize_query(self, statement: str) -> str:
-        """Sanitize query statement for logging (remove sensitive data patterns)."""
-        # Remove potential sensitive data patterns
+        """Sanitize query statement for logging (remove sensitive data patterns).
+
+        When the statement mentions a sensitive pattern, every literal value
+        (single-quoted, including escaped quotes and a literal cut short, or
+        dollar-quoted) and every comment is replaced by one marker, so the
+        value never reaches the log while the shape of the SQL stays readable.
+        """
         sensitive_patterns = [
             "password",
             "token",
@@ -96,14 +161,11 @@ class DatabaseMonitor:
             "key",
         ]
 
-        safe_statement = statement
-        for pattern in sensitive_patterns:
-            if pattern in safe_statement.lower():
-                # Replace values that might be sensitive
-                safe_statement = safe_statement.replace("'", "'***'")
-                break
+        statement_lower = statement.lower()
+        if any(pattern in statement_lower for pattern in sensitive_patterns):
+            return _mask_sql_values(statement)
 
-        return safe_statement
+        return statement
 
     def _classify_query(self, statement: str) -> str:
         """Classify query type for monitoring."""
@@ -125,178 +187,6 @@ class DatabaseMonitor:
             return "DROP"
         else:
             return "OTHER"
-
-    @contextmanager
-    def monitor_query(self, query_name: str) -> Generator[None, None, None]:
-        """Context manager for monitoring specific query performance."""
-        start_time = time.time()
-        try:
-            yield
-        finally:
-            execution_time = time.time() - start_time
-            logger.log_database_operation(
-                message=f"Query '{query_name}' completed",
-                query_type=query_name,
-                execution_time_ms=execution_time * 1000,
-            )
-
-    def get_performance_stats(self) -> dict[str, Any]:
-        """Get current database performance statistics."""
-        return {
-            "query_stats": self.query_stats.copy(),
-            "slow_query_threshold_ms": self.slow_query_threshold * 1000,
-            "performance_ratios": {
-                "slow_query_percentage": (
-                    (
-                        self.query_stats["slow_queries"]
-                        / max(self.query_stats["total_queries"], 1)
-                    )
-                    * 100
-                ),
-                "average_execution_time_ms": self.query_stats["average_execution_time"]
-                * 1000,
-                "slowest_query_time_ms": self.query_stats["slowest_query_time"] * 1000,
-            },
-        }
-
-    def check_database_health(self, db: Session) -> dict[str, Any]:
-        """Check database health and performance indicators."""
-        health_info = {
-            "connection_status": "unknown",
-            "performance_stats": self.get_performance_stats(),
-            "database_size": None,
-            "active_connections": None,
-            "table_stats": {},
-        }
-
-        try:
-            # Test basic connectivity
-            with self.monitor_query("health_check"):
-                result = db.execute(text("SELECT 1")).scalar()
-                health_info["connection_status"] = (
-                    "healthy" if result == 1 else "unhealthy"
-                )
-
-            # Get database size (PostgreSQL specific)
-            try:
-                with self.monitor_query("database_size"):
-                    size_result = db.execute(
-                        text("""
-                        SELECT pg_size_pretty(pg_database_size(current_database())) as size
-                    """)
-                    ).fetchone()
-                    if size_result:
-                        health_info["database_size"] = size_result[0]
-            except Exception as e:
-                logger.log_operation(
-                    level=30,  # WARNING
-                    message="Could not retrieve database size",
-                    operation="database_health_check",
-                    extra_fields={"error": str(e)},
-                )
-
-            # Get active connections (PostgreSQL specific)
-            try:
-                with self.monitor_query("active_connections"):
-                    conn_result = db.execute(
-                        text("""
-                        SELECT count(*) as active_connections
-                        FROM pg_stat_activity
-                        WHERE state = 'active'
-                    """)
-                    ).fetchone()
-                    if conn_result:
-                        health_info["active_connections"] = conn_result[0]
-            except Exception as e:
-                logger.log_operation(
-                    level=30,  # WARNING
-                    message="Could not retrieve active connections",
-                    operation="database_health_check",
-                    extra_fields={"error": str(e)},
-                )
-
-            # Get table statistics
-            try:
-                with self.monitor_query("table_stats"):
-                    table_results = db.execute(
-                        text("""
-                        SELECT
-                            schemaname,
-                            tablename,
-                            n_tup_ins as inserts,
-                            n_tup_upd as updates,
-                            n_tup_del as deletes,
-                            n_live_tup as live_rows,
-                            n_dead_tup as dead_rows
-                        FROM pg_stat_user_tables
-                        ORDER BY n_live_tup DESC
-                        LIMIT 10
-                    """)
-                    ).fetchall()
-
-                    health_info["table_stats"] = [
-                        {
-                            "schema": row[0],
-                            "table": row[1],
-                            "inserts": row[2],
-                            "updates": row[3],
-                            "deletes": row[4],
-                            "live_rows": row[5],
-                            "dead_rows": row[6],
-                        }
-                        for row in table_results
-                    ]
-            except Exception as e:
-                logger.log_operation(
-                    level=30,  # WARNING
-                    message="Could not retrieve table statistics",
-                    operation="database_health_check",
-                    extra_fields={"error": str(e)},
-                )
-
-        except Exception as e:
-            health_info["connection_status"] = "failed"
-            logger.log_operation(
-                level=50,  # ERROR
-                message="Database health check failed",
-                operation="database_health_check",
-                extra_fields={"error": str(e)},
-            )
-
-        return health_info
-
-    def suggest_optimizations(self) -> list[str]:
-        """Suggest database optimizations based on performance stats."""
-        suggestions = []
-        stats = self.query_stats
-
-        if stats["total_queries"] > 0:
-            slow_percentage = (stats["slow_queries"] / stats["total_queries"]) * 100
-
-            if slow_percentage > 10:
-                suggestions.append(
-                    f"High slow query percentage ({slow_percentage:.1f}%). "
-                    "Consider adding indexes to frequently queried columns."
-                )
-
-            if stats["average_execution_time"] > 0.5:
-                suggestions.append(
-                    f"Average query time is high ({stats['average_execution_time']:.3f}s). "
-                    "Review query patterns and consider database tuning."
-                )
-
-            if stats["slowest_query_time"] > 5.0:
-                suggestions.append(
-                    f"Extremely slow query detected ({stats['slowest_query_time']:.3f}s). "
-                    "Investigate and optimize the slowest queries."
-                )
-
-        if not suggestions:
-            suggestions.append(
-                "Database performance looks good! No optimizations needed."
-            )
-
-        return suggestions
 
 
 # Global database monitor instance
@@ -325,8 +215,6 @@ def setup_database_monitoring(engine: Engine) -> None:
             "monitoring_features": [
                 "query_performance_tracking",
                 "slow_query_detection",
-                "database_health_checks",
-                "optimization_suggestions",
             ],
         },
     )
