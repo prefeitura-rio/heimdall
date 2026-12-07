@@ -3,6 +3,7 @@ Database performance monitoring service for Heimdall Admin Service.
 Tracks query performance and logs slow queries.
 """
 
+import re
 import time
 from typing import Any
 
@@ -12,6 +13,68 @@ from sqlalchemy.engine import Engine
 from app.logging_config import get_structured_logger
 
 logger = get_structured_logger(__name__)
+
+_LITERAL_MARKER = "'***'"
+_COMMENT_MARKER = "/* *** */"
+
+# The pieces of a SQL statement that can hold a value, matched left to right so
+# a quote inside one never shifts the next: a quoted identifier ("..."), kept
+# as it is; a comment (-- to the end of the line, or /* ... */, which nests in
+# PostgreSQL), masked; and a literal value, masked: a dollar-quoted string
+# ($$...$$ or $tag$...$tag$), an escape string (E'...', where \' escapes a
+# quote) or a standard string ('...', where only a doubled '' escapes a quote
+# and a backslash is a plain character). A literal or comment never closed (the
+# statement was cut short) runs to the end; an identifier never closed is not
+# one, so the scan goes on past its quote. As in PostgreSQL, a tag or an
+# identifier takes an ASCII letter, an underscore or any non-ASCII character,
+# and a $ or E right after an identifier is part of it, never the start of a
+# literal.
+_IDENTIFIER_START = "A-Za-z_\\x80-\\U0010ffff"
+_IDENTIFIER_CHAR = _IDENTIFIER_START + "0-9"
+_SQL_TOKEN = re.compile(
+    r'(?P<identifier>"(?:[^"]|"")*")'
+    r"|(?P<line_comment>--[^\n]*)"
+    r"|(?P<block_comment>/\*)"
+    rf"|(?<![{_IDENTIFIER_CHAR}$])\$"
+    rf"(?P<tag>[{_IDENTIFIER_START}][{_IDENTIFIER_CHAR}]*)?\$"
+    r".*?(?:\$(?(tag)(?P=tag))\$|\Z)"
+    rf"|(?<![{_IDENTIFIER_CHAR}$])[Ee]'(?:[^'\\]|\\.|'')*(?:'|\Z)"
+    r"|'(?:[^']|'')*(?:'|\Z)",
+    re.DOTALL,
+)
+_BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
+
+
+def _block_comment_end(statement: str, start: int) -> int:
+    """End of the (possibly nested) block comment opened at ``start``."""
+    depth = 1
+    for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(statement, start + 2):
+        depth += 1 if delimiter.group() == "/*" else -1
+        if depth == 0:
+            return delimiter.end()
+    return len(statement)
+
+
+def _mask_sql_values(statement: str) -> str:
+    """Replace every literal and comment of ``statement`` by a marker."""
+    pieces: list[str] = []
+    position = 0
+    while (match := _SQL_TOKEN.search(statement, position)) is not None:
+        pieces.append(statement[position : match.start()])
+        if match.group("identifier") is not None:
+            pieces.append(match.group("identifier"))
+            position = match.end()
+        elif match.group("block_comment") is not None:
+            pieces.append(_COMMENT_MARKER)
+            position = _block_comment_end(statement, match.start())
+        elif match.group("line_comment") is not None:
+            pieces.append(_COMMENT_MARKER)
+            position = match.end()
+        else:
+            pieces.append(_LITERAL_MARKER)
+            position = match.end()
+    pieces.append(statement[position:])
+    return "".join(pieces)
 
 
 class DatabaseMonitor:
@@ -84,8 +147,13 @@ class DatabaseMonitor:
             )
 
     def _sanitize_query(self, statement: str) -> str:
-        """Sanitize query statement for logging (remove sensitive data patterns)."""
-        # Remove potential sensitive data patterns
+        """Sanitize query statement for logging (remove sensitive data patterns).
+
+        When the statement mentions a sensitive pattern, every literal value
+        (single-quoted, including escaped quotes and a literal cut short, or
+        dollar-quoted) and every comment is replaced by one marker, so the
+        value never reaches the log while the shape of the SQL stays readable.
+        """
         sensitive_patterns = [
             "password",
             "token",
@@ -93,14 +161,11 @@ class DatabaseMonitor:
             "key",
         ]
 
-        safe_statement = statement
-        for pattern in sensitive_patterns:
-            if pattern in safe_statement.lower():
-                # Replace values that might be sensitive
-                safe_statement = safe_statement.replace("'", "'***'")
-                break
+        statement_lower = statement.lower()
+        if any(pattern in statement_lower for pattern in sensitive_patterns):
+            return _mask_sql_values(statement)
 
-        return safe_statement
+        return statement
 
     def _classify_query(self, statement: str) -> str:
         """Classify query type for monitoring."""
