@@ -108,6 +108,15 @@ def test_every_literal_is_masked(monitor):
             f"SELECT 1 FROM t WHERE token = x /* password {SECRET} */",
             f"SELECT 1 FROM t WHERE token = x {COMMENT_MARKER}",
         ),
+        # Block comments nest: the comment ends at its own closing delimiter.
+        (
+            f"SELECT 1 /* a /* b */ it's */ FROM t WHERE token = '{SECRET}'",
+            f"SELECT 1 {COMMENT_MARKER} FROM t WHERE token = {MARKER}",
+        ),
+        (
+            f"SELECT 1 FROM t WHERE token = x /* a /* b */ {SECRET}",
+            f"SELECT 1 FROM t WHERE token = x {COMMENT_MARKER}",
+        ),
         # Literal cut short (never closed): masked up to the end.
         (
             f"SELECT * FROM t WHERE password = '{SECRET}",

@@ -19,28 +19,55 @@ _COMMENT_MARKER = "/* *** */"
 
 # The pieces of a SQL statement that can hold a value, matched left to right so
 # a quote inside one never shifts the next: a quoted identifier ("..."), kept
-# as it is; a comment (-- to the end of the line, or /* ... */), masked; and a
-# literal value, masked: a dollar-quoted string ($$...$$ or $tag$...$tag$), an
-# escape string (E'...', where \' escapes a quote) or a standard string ('...',
-# where only a doubled '' escapes a quote and a backslash is a plain character).
-# A literal or comment never closed (the statement was cut short) runs to the
-# end; an identifier never closed is not one, so the scan goes on past its quote.
+# as it is; a comment (-- to the end of the line, or /* ... */, which nests in
+# PostgreSQL), masked; and a literal value, masked: a dollar-quoted string
+# ($$...$$ or $tag$...$tag$), an escape string (E'...', where \' escapes a
+# quote) or a standard string ('...', where only a doubled '' escapes a quote
+# and a backslash is a plain character). A literal or comment never closed (the
+# statement was cut short) runs to the end; an identifier never closed is not
+# one, so the scan goes on past its quote.
 _SQL_TOKEN = re.compile(
     r'(?P<identifier>"(?:[^"]|"")*")'
-    r"|(?P<comment>--[^\n]*|/\*.*?(?:\*/|\Z))"
+    r"|(?P<line_comment>--[^\n]*)"
+    r"|(?P<block_comment>/\*)"
     r"|\$(?P<tag>[A-Za-z_][A-Za-z0-9_]*)?\$.*?(?:\$(?(tag)(?P=tag))\$|\Z)"
     r"|(?<![A-Za-z0-9_$])[Ee]'(?:[^'\\]|\\.|'')*(?:'|\Z)"
     r"|'(?:[^']|'')*(?:'|\Z)",
     re.DOTALL,
 )
+_BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 
 
-def _mask_sql_token(match: re.Match[str]) -> str:
-    if match.group("identifier") is not None:
-        return match.group("identifier")
-    if match.group("comment") is not None:
-        return _COMMENT_MARKER
-    return _LITERAL_MARKER
+def _block_comment_end(statement: str, start: int) -> int:
+    """End of the (possibly nested) block comment opened at ``start``."""
+    depth = 1
+    for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(statement, start + 2):
+        depth += 1 if delimiter.group() == "/*" else -1
+        if depth == 0:
+            return delimiter.end()
+    return len(statement)
+
+
+def _mask_sql_values(statement: str) -> str:
+    """Replace every literal and comment of ``statement`` by a marker."""
+    pieces: list[str] = []
+    position = 0
+    while (match := _SQL_TOKEN.search(statement, position)) is not None:
+        pieces.append(statement[position : match.start()])
+        if match.group("identifier") is not None:
+            pieces.append(match.group("identifier"))
+            position = match.end()
+        elif match.group("block_comment") is not None:
+            pieces.append(_COMMENT_MARKER)
+            position = _block_comment_end(statement, match.start())
+        elif match.group("line_comment") is not None:
+            pieces.append(_COMMENT_MARKER)
+            position = match.end()
+        else:
+            pieces.append(_LITERAL_MARKER)
+            position = match.end()
+    pieces.append(statement[position:])
+    return "".join(pieces)
 
 
 class DatabaseMonitor:
@@ -129,7 +156,7 @@ class DatabaseMonitor:
 
         statement_lower = statement.lower()
         if any(pattern in statement_lower for pattern in sensitive_patterns):
-            return _SQL_TOKEN.sub(_mask_sql_token, statement)
+            return _mask_sql_values(statement)
 
         return statement
 
