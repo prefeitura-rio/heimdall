@@ -117,7 +117,8 @@ def test_every_literal_is_masked(monitor):
             f"SELECT 1 FROM t WHERE token = x /* a /* b */ {SECRET}",
             f"SELECT 1 FROM t WHERE token = x {COMMENT_MARKER}",
         ),
-        # A tag of a dollar quote takes any letter, as in PostgreSQL.
+        # A tag of a dollar quote takes any non-ASCII character, as in
+        # PostgreSQL.
         (
             f"SELECT * FROM t WHERE password = $é$ {SECRET}$é$",
             f"SELECT * FROM t WHERE password = {MARKER}",
@@ -132,6 +133,18 @@ def test_every_literal_is_masked(monitor):
         (
             f"UPDATE t SET token = 'a' WHERE çE'{SECRET}' = 1",
             f"UPDATE t SET token = {MARKER} WHERE çE{MARKER} = 1",
+        ),
+        (
+            f"SELECT * FROM t WHERE password = $€$ {SECRET}$€$",
+            f"SELECT * FROM t WHERE password = {MARKER}",
+        ),
+        (
+            f"UPDATE t SET €$c$ = 'x$c$ {SECRET}' WHERE token = 1",
+            f"UPDATE t SET €$c$ = {MARKER} WHERE token = 1",
+        ),
+        (
+            f"SELECT * FROM t WHERE €E'a\\', token = '{SECRET}'",
+            f"SELECT * FROM t WHERE €E{MARKER}, token = {MARKER}",
         ),
         # Literal cut short (never closed): masked up to the end.
         (

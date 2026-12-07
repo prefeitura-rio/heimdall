@@ -26,14 +26,19 @@ _COMMENT_MARKER = "/* *** */"
 # and a backslash is a plain character). A literal or comment never closed (the
 # statement was cut short) runs to the end; an identifier never closed is not
 # one, so the scan goes on past its quote. As in PostgreSQL, a tag or an
-# identifier takes any letter (not only ASCII), and a $ or E right after an
-# identifier is part of it, never the start of a literal.
+# identifier takes an ASCII letter, an underscore or any non-ASCII character,
+# and a $ or E right after an identifier is part of it, never the start of a
+# literal.
+_IDENTIFIER_START = "A-Za-z_\\x80-\\U0010ffff"
+_IDENTIFIER_CHAR = _IDENTIFIER_START + "0-9"
 _SQL_TOKEN = re.compile(
     r'(?P<identifier>"(?:[^"]|"")*")'
     r"|(?P<line_comment>--[^\n]*)"
     r"|(?P<block_comment>/\*)"
-    r"|(?<![\w$])\$(?P<tag>[^\W\d]\w*)?\$.*?(?:\$(?(tag)(?P=tag))\$|\Z)"
-    r"|(?<![\w$])[Ee]'(?:[^'\\]|\\.|'')*(?:'|\Z)"
+    rf"|(?<![{_IDENTIFIER_CHAR}$])\$"
+    rf"(?P<tag>[{_IDENTIFIER_START}][{_IDENTIFIER_CHAR}]*)?\$"
+    r".*?(?:\$(?(tag)(?P=tag))\$|\Z)"
+    rf"|(?<![{_IDENTIFIER_CHAR}$])[Ee]'(?:[^'\\]|\\.|'')*(?:'|\Z)"
     r"|'(?:[^']|'')*(?:'|\Z)",
     re.DOTALL,
 )
