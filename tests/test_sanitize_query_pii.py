@@ -117,6 +117,22 @@ def test_every_literal_is_masked(monitor):
             f"SELECT 1 FROM t WHERE token = x /* a /* b */ {SECRET}",
             f"SELECT 1 FROM t WHERE token = x {COMMENT_MARKER}",
         ),
+        # A tag of a dollar quote takes any letter, as in PostgreSQL.
+        (
+            f"SELECT * FROM t WHERE password = $é$ {SECRET}$é$",
+            f"SELECT * FROM t WHERE password = {MARKER}",
+        ),
+        # A $ inside an identifier does not open a dollar quote that would end
+        # inside the next literal.
+        (
+            f"UPDATE t SET ab$c$ = 'x$c$ {SECRET}' WHERE token = 1",
+            f"UPDATE t SET ab$c$ = {MARKER} WHERE token = 1",
+        ),
+        # An E right after an identifier (with a non-ASCII letter) is part of it.
+        (
+            f"UPDATE t SET token = 'a' WHERE çE'{SECRET}' = 1",
+            f"UPDATE t SET token = {MARKER} WHERE çE{MARKER} = 1",
+        ),
         # Literal cut short (never closed): masked up to the end.
         (
             f"SELECT * FROM t WHERE password = '{SECRET}",
