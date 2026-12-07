@@ -15,17 +15,32 @@ from app.logging_config import get_structured_logger
 logger = get_structured_logger(__name__)
 
 _LITERAL_MARKER = "'***'"
+_COMMENT_MARKER = "/* *** */"
 
-# A SQL literal value: a dollar-quoted string ($$...$$ or $tag$...$tag$), an
+# The pieces of a SQL statement that can hold a value, matched left to right so
+# a quote inside one never shifts the next: a quoted identifier ("..."), kept
+# as it is; a comment (-- to the end of the line, or /* ... */), masked; and a
+# literal value, masked: a dollar-quoted string ($$...$$ or $tag$...$tag$), an
 # escape string (E'...', where \' escapes a quote) or a standard string ('...',
 # where only a doubled '' escapes a quote and a backslash is a plain character).
-# A literal never closed (the statement was cut short) runs to the end.
-_SQL_LITERAL = re.compile(
-    r"\$(?P<tag>[A-Za-z_][A-Za-z0-9_]*)?\$.*?(?:\$(?(tag)(?P=tag))\$|\Z)"
+# A literal or comment never closed (the statement was cut short) runs to the
+# end; an identifier never closed is not one, so the scan goes on past its quote.
+_SQL_TOKEN = re.compile(
+    r'(?P<identifier>"(?:[^"]|"")*")'
+    r"|(?P<comment>--[^\n]*|/\*.*?(?:\*/|\Z))"
+    r"|\$(?P<tag>[A-Za-z_][A-Za-z0-9_]*)?\$.*?(?:\$(?(tag)(?P=tag))\$|\Z)"
     r"|(?<![A-Za-z0-9_$])[Ee]'(?:[^'\\]|\\.|'')*(?:'|\Z)"
     r"|'(?:[^']|'')*(?:'|\Z)",
     re.DOTALL,
 )
+
+
+def _mask_sql_token(match: re.Match[str]) -> str:
+    if match.group("identifier") is not None:
+        return match.group("identifier")
+    if match.group("comment") is not None:
+        return _COMMENT_MARKER
+    return _LITERAL_MARKER
 
 
 class DatabaseMonitor:
@@ -102,8 +117,8 @@ class DatabaseMonitor:
 
         When the statement mentions a sensitive pattern, every literal value
         (single-quoted, including escaped quotes and a literal cut short, or
-        dollar-quoted) is replaced by one marker, so the value never reaches
-        the log while the shape of the SQL stays readable.
+        dollar-quoted) and every comment is replaced by one marker, so the
+        value never reaches the log while the shape of the SQL stays readable.
         """
         sensitive_patterns = [
             "password",
@@ -114,7 +129,7 @@ class DatabaseMonitor:
 
         statement_lower = statement.lower()
         if any(pattern in statement_lower for pattern in sensitive_patterns):
-            return _SQL_LITERAL.sub(_LITERAL_MARKER, statement)
+            return _SQL_TOKEN.sub(_mask_sql_token, statement)
 
         return statement
 

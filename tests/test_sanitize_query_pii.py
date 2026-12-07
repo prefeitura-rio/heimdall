@@ -12,6 +12,7 @@ line written by the ``StructuredFormatter`` holds none of the values.
 
 import json
 import logging
+import time
 
 import pytest
 
@@ -21,6 +22,7 @@ from app.services.database_monitor import DatabaseMonitor
 SECRET = "hunter2"  # synthetic
 TOKEN = "tok_9f8e7d6c5b4a"  # synthetic
 MARKER = "'***'"
+COMMENT_MARKER = "/* *** */"
 
 
 @pytest.fixture
@@ -82,6 +84,30 @@ def test_every_literal_is_masked(monitor):
             f"SELECT * FROM t WHERE token = $q$'{SECRET}'$q$ AND id = 1",
             f"SELECT * FROM t WHERE token = {MARKER} AND id = 1",
         ),
+        # A quote inside a quoted identifier does not shift the literals.
+        (
+            f"""UPDATE "it's" SET token = '{SECRET}' WHERE id = 1""",
+            f"""UPDATE "it's" SET token = {MARKER} WHERE id = 1""",
+        ),
+        # A quoted identifier never closed does not hide the literals after it.
+        (
+            f"""UPDATE "t SET token = '{SECRET}'""",
+            f"""UPDATE "t SET token = {MARKER}""",
+        ),
+        # Comments are masked, and a quote inside one does not shift the
+        # literals.
+        (
+            f"SELECT 1 -- don't\nFROM t WHERE token = '{SECRET}'",
+            f"SELECT 1 {COMMENT_MARKER}\nFROM t WHERE token = {MARKER}",
+        ),
+        (
+            f"SELECT 1 /* it's */ FROM t WHERE token = '{SECRET}'",
+            f"SELECT 1 {COMMENT_MARKER} FROM t WHERE token = {MARKER}",
+        ),
+        (
+            f"SELECT 1 FROM t WHERE token = x /* password {SECRET} */",
+            f"SELECT 1 FROM t WHERE token = x {COMMENT_MARKER}",
+        ),
         # Literal cut short (never closed): masked up to the end.
         (
             f"SELECT * FROM t WHERE password = '{SECRET}",
@@ -112,6 +138,16 @@ def test_bound_parameter_placeholders_stay(monitor):
     )
 
     assert monitor._sanitize_query(statement) == statement
+
+
+def test_long_hostile_statement_is_masked_in_linear_time(monitor):
+    statement = "SELECT * FROM t WHERE password = " + "'$$\"/*" * 50_000
+
+    started = time.perf_counter()
+    sanitized = monitor._sanitize_query(statement)
+
+    assert time.perf_counter() - started < 2.0
+    assert sanitized.startswith("SELECT * FROM t WHERE password = ")
 
 
 def test_statement_without_sensitive_pattern_is_unchanged(monitor):
