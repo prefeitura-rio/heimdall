@@ -3,6 +3,7 @@ Database performance monitoring service for Heimdall Admin Service.
 Tracks query performance and logs slow queries.
 """
 
+import re
 import time
 from typing import Any
 
@@ -12,6 +13,19 @@ from sqlalchemy.engine import Engine
 from app.logging_config import get_structured_logger
 
 logger = get_structured_logger(__name__)
+
+_LITERAL_MARKER = "'***'"
+
+# A SQL literal value: a dollar-quoted string ($$...$$ or $tag$...$tag$), an
+# escape string (E'...', where \' escapes a quote) or a standard string ('...',
+# where only a doubled '' escapes a quote and a backslash is a plain character).
+# A literal never closed (the statement was cut short) runs to the end.
+_SQL_LITERAL = re.compile(
+    r"\$(?P<tag>[A-Za-z_][A-Za-z0-9_]*)?\$.*?(?:\$(?(tag)(?P=tag))\$|\Z)"
+    r"|(?<![A-Za-z0-9_$])[Ee]'(?:[^'\\]|\\.|'')*(?:'|\Z)"
+    r"|'(?:[^']|'')*(?:'|\Z)",
+    re.DOTALL,
+)
 
 
 class DatabaseMonitor:
@@ -84,8 +98,13 @@ class DatabaseMonitor:
             )
 
     def _sanitize_query(self, statement: str) -> str:
-        """Sanitize query statement for logging (remove sensitive data patterns)."""
-        # Remove potential sensitive data patterns
+        """Sanitize query statement for logging (remove sensitive data patterns).
+
+        When the statement mentions a sensitive pattern, every literal value
+        (single-quoted, including escaped quotes and a literal cut short, or
+        dollar-quoted) is replaced by one marker, so the value never reaches
+        the log while the shape of the SQL stays readable.
+        """
         sensitive_patterns = [
             "password",
             "token",
@@ -93,14 +112,11 @@ class DatabaseMonitor:
             "key",
         ]
 
-        safe_statement = statement
-        for pattern in sensitive_patterns:
-            if pattern in safe_statement.lower():
-                # Replace values that might be sensitive
-                safe_statement = safe_statement.replace("'", "'***'")
-                break
+        statement_lower = statement.lower()
+        if any(pattern in statement_lower for pattern in sensitive_patterns):
+            return _SQL_LITERAL.sub(_LITERAL_MARKER, statement)
 
-        return safe_statement
+        return statement
 
     def _classify_query(self, statement: str) -> str:
         """Classify query type for monitoring."""
