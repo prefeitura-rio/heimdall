@@ -32,6 +32,14 @@ ASSIGN_ROLE_ACTION_FAILED_DETAIL = "Failed to assign action to role"
 REMOVE_ROLE_ACTION_FAILED_DETAIL = "Failed to remove action from role"
 DELETE_ROLE_FAILED_DETAIL = "Failed to delete role"
 
+# The role that the Keycloak admin client role grants (SPEC.md Section 3.1) and the
+# 403 detail for a non-superadmin trying to assign it to a group (DEV-1044).
+SUPERADMIN_ROLE = "superadmin"
+SUPERADMIN_GROUP_ASSIGN_DENIED_DETAIL = (
+    "Only a superadmin can assign the superadmin role to a group: "
+    "it comes from the Keycloak admin client role"
+)
+
 
 # Import ActionResponse from actions router
 class ActionResponse(BaseModel):
@@ -498,7 +506,44 @@ async def list_group_roles(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
-@router.post("/groups/{group_name}/roles", response_model=RoleAssignmentResponse)
+@router.post(
+    "/groups/{group_name}/roles",
+    response_model=RoleAssignmentResponse,
+    summary="Assign a role to a group",
+    description=f"""
+Assign a role to a group: every member of the group inherits it.
+
+**Authorization**: the caller needs the `heimdall:group:assign_role` action on the
+group (checked via Cerbos).
+
+**`{SUPERADMIN_ROLE}`**: the role comes from the Keycloak admin client role
+(`KEYCLOAK_ADMIN_ROLE`) and leaves with it, so only a superadmin can assign it to a
+group. Any other caller gets 403 (audited), and nothing is stored.
+
+**Idempotency**: assigning a role the group already has is not an error.
+    """,
+    responses={
+        403: {
+            "description": (
+                "Forbidden - Insufficient permissions to assign roles to the group, "
+                f"or a caller who is not a superadmin tried to assign '{SUPERADMIN_ROLE}'"
+            ),
+            "content": {
+                "application/json": {
+                    "example": {"detail": SUPERADMIN_GROUP_ASSIGN_DENIED_DETAIL}
+                }
+            },
+        },
+        404: {
+            "description": "Group or role not found",
+            "content": {
+                "application/json": {
+                    "example": {"detail": "Role 'unknown-role' not found"}
+                }
+            },
+        },
+    },
+)
 async def assign_role_to_group(
     group_name: str,
     assign_data: RoleAssignRequest,
@@ -528,6 +573,20 @@ async def assign_role_to_group(
             current_user,
             operation="assign_role_to_group",
             detail=f"Permission denied to assign roles to group '{group_name}'",
+            target_type="role",
+            target_id=f"group:{group_name}:role:{assign_data.role_name}",
+            request_payload={"group_name": group_name, **assign_data.model_dump()},
+        )
+
+    # superadmin follows the Keycloak admin client role (SPEC.md Section 3.1), and a
+    # role held by a group is inherited by every member: a caller who is not a
+    # superadmin must not be able to hand it out (DEV-1044).
+    if assign_data.role_name == SUPERADMIN_ROLE and SUPERADMIN_ROLE not in caller_roles:
+        raise forbidden(
+            db,
+            current_user,
+            operation="assign_role_to_group",
+            detail=SUPERADMIN_GROUP_ASSIGN_DENIED_DETAIL,
             target_type="role",
             target_id=f"group:{group_name}:role:{assign_data.role_name}",
             request_payload={"group_name": group_name, **assign_data.model_dump()},
