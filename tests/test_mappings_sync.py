@@ -50,6 +50,50 @@ VAGA_TRANSITIONS = (
     "unfreeze",
 )
 
+# DEV-1065: eight routes of the go-api that had no mapping at the edge: the
+# citizen's list of applications, the stage of an application, the replacement
+# of each resume section and the zones of a vacancy (routes_emp.go).
+GO_EMP = "/go/api/v1/empregabilidade"
+STATUS_ACTION = "synthetic:candidatura:status"
+CURRICULO_SECTIONS = (
+    "conquistas",
+    "cursos-complementares",
+    "experiencias",
+    "formacoes",
+    "idiomas",
+)
+
+
+def _curriculo_read_action(section):
+    return f"synthetic:curriculo:{section}:read"
+
+
+# Each of the eight routes, with the concrete path a request uses, and the
+# action it must resolve to once the file is applied on the staging-like DB.
+_CPF = "00000000000"
+_ID = "00000000-0000-0000-0000-000000000000"
+DEV_1065_ROUTES = {
+    ("GET", f"{GO_EMP}/candidaturas/usuario/{{cpf}}"): (
+        f"{GO_EMP}/candidaturas/usuario/{_CPF}",
+        CITIZEN_ACTION,
+    ),
+    ("PUT", f"{GO_EMP}/candidaturas/{{id}}/etapa"): (
+        f"{GO_EMP}/candidaturas/{_ID}/etapa",
+        STATUS_ACTION,
+    ),
+    ("PUT", f"{GO_EMP}/vagas/{{id}}/zonas"): (
+        f"{GO_EMP}/vagas/{_ID}/zonas",
+        VAGA_ACTION,
+    ),
+    **{
+        ("PUT", f"{GO_EMP}/curriculo/{{cpf}}/{section}"): (
+            f"{GO_EMP}/curriculo/{_CPF}/{section}",
+            _curriculo_read_action(section),
+        )
+        for section in CURRICULO_SECTIONS
+    },
+}
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _tracing():
@@ -123,7 +167,15 @@ def _actions_by_key(db):
 @pytest.fixture
 def staging_like(db):
     """The state the issue describes: siblings mapped, the four cases not."""
-    for name in ("public", WRITE_ACTION, CITIZEN_ACTION, OTHER_ACTION, VAGA_ACTION):
+    for name in (
+        "public",
+        WRITE_ACTION,
+        CITIZEN_ACTION,
+        OTHER_ACTION,
+        VAGA_ACTION,
+        STATUS_ACTION,
+        *(_curriculo_read_action(section) for section in CURRICULO_SECTIONS),
+    ):
         _action(db, name)
     go = "/go/api/v1"
     # DEV-749: the zonas catalog has no mapping at all (no action mapping).
@@ -131,8 +183,14 @@ def staging_like(db):
     _mapping(db, "POST", f"{go}/categorias$", WRITE_ACTION)
     _mapping(db, "PUT", f"{go}/categorias/([^/]+)$", WRITE_ACTION)
     _mapping(db, "DELETE", f"{go}/categorias/([^/]+)$", WRITE_ACTION)
+    # DEV-1065: the citizen's list of applications only exists without the /go
+    # prefix, as the OpenAPI tool generates it: the database resolves it, but
+    # the anchored regex of the edge does not match "/go/api/...".
     _mapping(
-        db, "GET", f"{go}/empregabilidade/candidaturas/usuario/([^/]+)$", CITIZEN_ACTION
+        db,
+        "GET",
+        "/api/v1/empregabilidade/candidaturas/usuario/([^/]+)$",
+        CITIZEN_ACTION,
     )
     _mapping(db, "POST", f"{go}/typesense/multi-search$", "public")
     for catalog in (
@@ -159,6 +217,18 @@ def staging_like(db):
     )
     # DEV-748: the edition of a vacancy is mapped, its idiomas-requisito is not.
     _mapping(db, "PUT", f"{go}/empregabilidade/vagas/([^/]+)$", VAGA_ACTION)
+    # DEV-1065: the siblings the eight routes follow are mapped (the sections
+    # of the resume by CPF, the status of an application); the eight are not.
+    for section in CURRICULO_SECTIONS:
+        _mapping(
+            db,
+            "GET",
+            f"{go}/empregabilidade/curriculo/([^/]+)/{section}$",
+            _curriculo_read_action(section),
+        )
+    _mapping(
+        db, "PUT", f"{go}/empregabilidade/candidaturas/([^/]+)/status$", STATUS_ACTION
+    )
     # Same route without "/go", as the OpenAPI tool also generates it.
     _mapping(db, "GET", "/api/v1/empregabilidade/tipos-pcd$", CITIZEN_ACTION)
     # A mapping of another application, never to be touched.
@@ -195,11 +265,12 @@ def test_versioned_file_covers_the_four_cases_of_the_issue():
     visualizar = entries[
         ("PUT", "/go/api/v1/empregabilidade/candidaturas/usuario/{cpf}/visualizar")
     ]
-    assert visualizar.same_as is not None
-    assert (visualizar.same_as.method, visualizar.same_as.path) == (
-        "GET",
-        "/go/api/v1/empregabilidade/candidaturas/usuario/{cpf}",
-    )
+    # DEV-1065: the list of the citizen is declared in the file now, and a
+    # same_as cannot point to a route declared in the file, so both take the
+    # explicit action the sync log showed for visualizar (DEV-650).
+    assert visualizar.same_as is None
+    assert visualizar.action == "authenticated"
+    assert visualizar.source == "DEV-567"
 
     for catalog in (
         "modelos-trabalho",
@@ -237,7 +308,7 @@ def test_versioned_file_covers_the_four_cases_of_the_issue():
             entries[("POST", f"/go/api/v1/typesense/{kind}/search")].action == "public"
         )
 
-    assert len(spec.mappings) == 42
+    assert len(spec.mappings) == 50
     assert spec.remove == []
 
 
@@ -272,7 +343,7 @@ def test_plan_on_staging_like_db_shows_what_enters_and_changes(staging_like):
     assert creates[("DELETE", "/go/api/v1/instituicoes/([^/]+)$")] == WRITE_ACTION
     assert creates[("GET", "/go/api/v1/instituicoes$")] == "public"
     assert creates[("POST", "/go/api/v1/typesense/cursos/search$")] == "public"
-    assert len(creates) == 30
+    assert len(creates) == 38
     assert updates[("GET", "/go/api/v1/empregabilidade/tipos-pcd/([^/]+)$")] == (
         CITIZEN_ACTION,
         "public",
@@ -362,11 +433,12 @@ def test_versioned_file_maps_idiomas_listing_and_vaga_idiomas_requisito():
     )
     assert requisito.source == "DEV-748"
     # The only vacancy routes in the file are sub-routes of a vacancy taking
-    # the action of its edition (DEV-748, DEV-861): the edition of the vacancy
-    # itself and the ownership check (vagaAuth, vagaOwnership) stay with the
-    # go-api.
+    # the action of its edition (DEV-748, DEV-861, DEV-1065): the edition of
+    # the vacancy itself and the ownership check (vagaAuth, vagaOwnership) stay
+    # with the go-api.
     assert {(e.method, e.path) for e in spec.mappings if "/vagas" in e.path} == {
-        ("PUT", "/go/api/v1/empregabilidade/vagas/{id}/idiomas-requisito")
+        ("PUT", "/go/api/v1/empregabilidade/vagas/{id}/idiomas-requisito"),
+        ("PUT", f"{VAGA_PATH}/zonas"),
     } | {("PUT", f"{VAGA_PATH}/{t}") for t in VAGA_TRANSITIONS}
 
 
@@ -590,7 +662,7 @@ def test_apply_makes_the_zonas_catalog_public_without_opening_its_writes(
     changes = {
         (c.method, c.path_pattern): (c.kind, c.old_action_name, c.action_name)
         for c in plan.changes
-        if "/zonas" in c.path_pattern
+        if c.path_pattern.startswith(f"{go}/zonas")
     }
     assert changes == {
         ("GET", f"{go}/zonas$"): (ChangeKind.CREATE, None, "public"),
@@ -676,6 +748,239 @@ def test_zonas_writes_without_the_idiomas_write_mappings_abort_before_any_write(
     before = _actions_by_key(db)
     assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_PLAN_ERRORS
     assert _actions_by_key(db) == before
+
+
+def test_versioned_file_maps_the_eight_routes_of_dev_1065():
+    spec = load_mapping_file(REPO_FILE)
+    entries = {(e.method, e.path): e for e in spec.mappings}
+
+    # The citizen's list and its "visualizar" take the same explicit action.
+    for method, path in (
+        ("GET", f"{GO_EMP}/candidaturas/usuario/{{cpf}}"),
+        ("PUT", f"{GO_EMP}/candidaturas/usuario/{{cpf}}/visualizar"),
+    ):
+        assert entries[(method, path)].action == "authenticated"
+        assert entries[(method, path)].same_as is None
+    assert entries[("GET", f"{GO_EMP}/candidaturas/usuario/{{cpf}}")].source == (
+        "DEV-1065"
+    )
+
+    # The stage of an application follows its status, each resume section
+    # follows the read of the same section, and the zones follow the edition of
+    # the vacancy (the action of idiomas-requisito).
+    refs = {
+        ("PUT", f"{GO_EMP}/candidaturas/{{id}}/etapa"): (
+            "PUT",
+            f"{GO_EMP}/candidaturas/{{id}}/status",
+        ),
+        ("PUT", f"{VAGA_PATH}/zonas"): ("PUT", VAGA_PATH),
+        **{
+            ("PUT", f"{GO_EMP}/curriculo/{{cpf}}/{section}"): (
+                "GET",
+                f"{GO_EMP}/curriculo/{{cpf}}/{section}",
+            )
+            for section in CURRICULO_SECTIONS
+        },
+    }
+    for key, (method, path) in refs.items():
+        entry = entries[key]
+        assert entry.action is None  # never an explicit action, never public
+        assert entry.same_as is not None
+        assert (entry.same_as.method, entry.same_as.path) == (method, path)
+        assert entry.source == "DEV-1065"
+
+    # Scope: only the eight routes of the issue were added to these families.
+    # The by-id routes of the resume, the other verbs of an application and
+    # the other sections (habilidades, situacao-interesses, banco) stay out.
+    assert {(e.method, e.path) for e in spec.mappings if "/curriculo" in e.path} == {
+        ("PUT", f"{GO_EMP}/curriculo/{{cpf}}/{section}")
+        for section in CURRICULO_SECTIONS
+    }
+    assert {(e.method, e.path) for e in spec.mappings if "/candidaturas" in e.path} == {
+        ("GET", f"{GO_EMP}/candidaturas/usuario/{{cpf}}"),
+        ("PUT", f"{GO_EMP}/candidaturas/usuario/{{cpf}}/visualizar"),
+        ("PUT", f"{GO_EMP}/candidaturas/{{id}}/etapa"),
+    }
+    assert set(DEV_1065_ROUTES) == {
+        ("GET", f"{GO_EMP}/candidaturas/usuario/{{cpf}}"),
+        *refs,
+    }
+
+
+def test_apply_makes_the_eight_routes_resolve_at_the_edge(
+    staging_like, engine, service
+):
+    db = staging_like
+    # The issue: the edge has no mapping for any of the eight routes.
+    for (method, _), (concrete, _action_name) in DEV_1065_ROUTES.items():
+        assert _resolves_at_edge(db, method, concrete) == set(), concrete
+
+    plan = build_plan(db, load_mapping_file(REPO_FILE))
+    assert plan.errors == []
+    changes = {
+        (c.method, c.path_pattern): (c.kind, c.old_action_name, c.action_name)
+        for c in plan.changes
+    }
+    for (method, path), (_concrete, action_name) in DEV_1065_ROUTES.items():
+        assert changes[(method, route_pattern(path))] == (
+            ChangeKind.CREATE,
+            None,
+            action_name,
+        ), path
+
+    sisters_before = {
+        key: action
+        for key, action in _actions_by_key(db).items()
+        if key[1].endswith("/status$")
+        or "/curriculo/" in key[1]
+        or key[1] == f"{GO_EMP}/vagas/([^/]+)$"
+    }
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
+
+    # Each route resolves, at the edge (anchored regex), to the action of its
+    # own sibling and to nothing else: the five sections of the resume do not
+    # share an action, so a PUT can only get the action of its own read.
+    for (method, _), (concrete, action_name) in DEV_1065_ROUTES.items():
+        assert _resolves_at_edge(db, method, concrete) == {action_name}, concrete
+    after = _actions_by_key(db)
+    for key, action in sisters_before.items():
+        assert after[key] == action, key  # the siblings keep their actions
+
+    # Only the verb and the path declared are mapped: the other verbs of the
+    # same paths, deeper paths and the neighbouring routes still have no
+    # mapping at the edge.
+    cpf_list = f"{GO_EMP}/candidaturas/usuario/{_CPF}"
+    etapa = f"{GO_EMP}/candidaturas/{_ID}/etapa"
+    for section in CURRICULO_SECTIONS:
+        resume = f"{GO_EMP}/curriculo/{_CPF}/{section}"
+        assert _resolves_at_edge(db, "PUT", f"{resume}/extra") == set()
+        assert _resolves_at_edge(db, "POST", resume) == set()
+        assert _resolves_at_edge(db, "DELETE", resume) == set()
+        assert _resolves_at_edge(db, "GET", resume) == {_curriculo_read_action(section)}
+    assert _resolves_at_edge(db, "PUT", f"{GO_EMP}/curriculo/{_CPF}/banco") == set()
+    assert _resolves_at_edge(db, "PUT", f"{GO_EMP}/curriculo/{_CPF}") == set()
+    assert _resolves_at_edge(db, "POST", cpf_list) == set()
+    assert _resolves_at_edge(db, "DELETE", cpf_list) == set()
+    assert _resolves_at_edge(db, "GET", f"{cpf_list}/visualizar") == set()
+    assert _resolves_at_edge(db, "PUT", f"{cpf_list}/other") == set()
+    assert _resolves_at_edge(db, "GET", etapa) == set()
+    assert _resolves_at_edge(db, "POST", etapa) == set()
+    assert _resolves_at_edge(db, "PUT", f"{etapa}/extra") == set()
+    assert _resolves_at_edge(db, "PUT", f"{GO_EMP}/candidaturas/{_ID}/approve") == set()
+    assert _resolves_at_edge(db, "PUT", f"{GO_EMP}/vagas/{_ID}/zonas/extra") == set()
+    assert _resolves_at_edge(db, "GET", f"{GO_EMP}/vagas/{_ID}/zonas") == set()
+    assert _resolves_at_edge(db, "POST", f"{GO_EMP}/vagas/{_ID}/zonas") == set()
+
+    # Idempotent: a second run changes nothing.
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
+    assert _actions_by_key(db) == after
+
+
+@pytest.mark.parametrize(
+    ("sibling", "dependents"),
+    [
+        *[
+            (
+                ("GET", f"{GO_EMP}/curriculo/([^/]+)/{section}$"),
+                [f"PUT {GO_EMP}/curriculo/{{cpf}}/{section}"],
+            )
+            for section in CURRICULO_SECTIONS
+        ],
+        (
+            ("PUT", f"{GO_EMP}/candidaturas/([^/]+)/status$"),
+            [f"PUT {GO_EMP}/candidaturas/{{id}}/etapa"],
+        ),
+        (
+            ("PUT", f"{GO_EMP}/vagas/([^/]+)$"),
+            [f"PUT {GO_EMP}/vagas/{{id}}/zonas"],
+        ),
+    ],
+)
+def test_dev_1065_route_without_its_sibling_mapping_aborts_before_any_write(
+    staging_like, engine, service, sibling, dependents
+):
+    # Each route takes the action of its sibling: without a mapping for the
+    # sibling the sync must not guess one (nor fall back to a public or
+    # authenticated action), and nothing is written.
+    db = staging_like
+    method, pattern = sibling
+    db.query(Endpoint).filter(
+        Endpoint.method == method, Endpoint.path_pattern == pattern
+    ).delete()
+    db.commit()
+    plan = build_plan(db, load_mapping_file(REPO_FILE))
+    for route in dependents:
+        assert any(
+            e.startswith(f"{route}:") and "no mapping for that route" in e
+            for e in plan.errors
+        ), route
+    before = _actions_by_key(db)
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_PLAN_ERRORS
+    assert _actions_by_key(db) == before
+
+
+def test_citizen_list_is_created_with_the_prefix_and_its_prefixless_alias_follows(
+    staging_like, engine, service
+):
+    # The list of the citizen only existed as the pattern without /go, with an
+    # action that is not the one of the file: the exact pattern is created and
+    # the alias is aligned, so it cannot win at the edge with a stale action.
+    db = staging_like
+    alias = (
+        db.query(Endpoint)
+        .filter(
+            Endpoint.method == "GET",
+            Endpoint.path_pattern
+            == "/api/v1/empregabilidade/candidaturas/usuario/([^/]+)$",
+        )
+        .one()
+    )
+    alias.action_id = _action(db, OTHER_ACTION).id
+    db.commit()
+    plan = build_plan(db, load_mapping_file(REPO_FILE))
+    assert plan.errors == []
+    changes = {
+        (c.method, c.path_pattern): (c.kind, c.old_action_name, c.action_name)
+        for c in plan.changes
+    }
+    assert changes[("GET", f"{GO_EMP}/candidaturas/usuario/([^/]+)$")] == (
+        ChangeKind.CREATE,
+        None,
+        CITIZEN_ACTION,
+    )
+    assert changes[
+        ("GET", "/api/v1/empregabilidade/candidaturas/usuario/([^/]+)$")
+    ] == (
+        ChangeKind.UPDATE,
+        OTHER_ACTION,
+        CITIZEN_ACTION,
+    )
+
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
+    cpf_list = f"{GO_EMP}/candidaturas/usuario/{_CPF}"
+    assert _resolves_at_edge(db, "GET", cpf_list) == {CITIZEN_ACTION}
+    assert _resolves_at_edge(db, "GET", cpf_list.removeprefix("/go")) == {
+        CITIZEN_ACTION
+    }
+
+
+def test_citizen_list_and_visualizar_do_not_depend_on_the_database_list_mapping(
+    staging_like, engine, service
+):
+    # visualizar used to take the action of the list from the database, so a
+    # database without that mapping aborted the whole sync. Both routes now
+    # carry the action in the file.
+    db = staging_like
+    db.query(Endpoint).filter(
+        Endpoint.path_pattern.like("%/candidaturas/usuario/%")
+    ).delete(synchronize_session=False)
+    db.commit()
+    plan = build_plan(db, load_mapping_file(REPO_FILE))
+    assert plan.errors == []
+    assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
+    cpf_list = f"{GO_EMP}/candidaturas/usuario/{_CPF}"
+    assert _resolves_at_edge(db, "GET", cpf_list) == {CITIZEN_ACTION}
+    assert _resolves_at_edge(db, "PUT", f"{cpf_list}/visualizar") == {CITIZEN_ACTION}
 
 
 def test_versioned_file_makes_the_public_course_catalog_public():
@@ -849,7 +1154,7 @@ def test_apply_is_idempotent_and_leaves_other_mappings_alone(
     capsys.readouterr()
     assert run("apply", str(REPO_FILE), db, engine, service) == EXIT_OK
     out = capsys.readouterr().out
-    assert "0 to create, 0 to update, 0 to delete, 42 unchanged" in out
+    assert "0 to create, 0 to update, 0 to delete, 50 unchanged" in out
     assert "No changes to apply." in out
     assert db.query(Endpoint).count() == count
 
@@ -860,7 +1165,7 @@ def test_plan_command_never_writes(staging_like, engine, service, capsys):
     assert run("plan", str(REPO_FILE), db, engine, service) == EXIT_OK
     assert _actions_by_key(db) == before
     out = capsys.readouterr().out
-    assert "30 to create, 13 to update, 0 to delete" in out
+    assert "38 to create, 13 to update, 0 to delete" in out
     assert "Dry run (plan): nothing was written." in out
     service.redis_mapping_service.store_mapping.assert_not_called()
 
