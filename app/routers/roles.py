@@ -13,7 +13,7 @@ from app.common.authz import forbidden, require_admin_permission
 from app.common.pagination import PaginatedResponse
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.exceptions import GroupNotFoundError
+from app.exceptions import GroupNotFoundError, RoleAssignedToUsersError
 from app.logging_config import get_structured_logger
 from app.models import User
 from app.services.action import ActionService
@@ -1182,9 +1182,11 @@ Delete a role from the system.
 Permissions are checked via Cerbos policies.
 
 **Cascade Effects**:
-- Removes the role from all groups that have it assigned
 - Removes all action permissions associated with the role
 - Updates Cerbos policies to reflect the role deletion
+
+**Conflicts**: a role that is still assigned to groups or directly to users is not
+deleted (409). Remove those assignments first.
 
 **Use Cases**:
 - Remove obsolete or unused roles
@@ -1311,6 +1313,11 @@ async def delete_role(
 
     except HTTPException:
         raise
+    except RoleAssignedToUsersError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        ) from None
     except Exception:
         logger.logger.exception(
             "Failed to delete role", extra={"operation": "delete_role"}
