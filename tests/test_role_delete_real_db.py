@@ -187,6 +187,94 @@ def test_deletion_is_audited_with_the_admin_who_deleted_the_role(db, service):
     assert audits[0].result["role_id"] == role_id
 
 
+def _delete_audits(db):
+    return db.query(AdminAudit).filter(AdminAudit.operation == "delete").all()
+
+
+def test_audit_keeps_the_permissions_that_leave_with_the_role(db, service):
+    # DEV-1131: removing each action one by one is audited; deleting the role must not
+    # hide what it granted. Granted in an order different from the sorted one.
+    role = _add_role(db, actions=["health:write", "health:read", "audit:read"])
+    role_id = role.id
+
+    exc, _ = _call(db, service)
+
+    assert exc is None
+    (audit,) = _delete_audits(db)
+    assert audit.result == {
+        "role_id": role_id,
+        "group_roles_removed": 0,
+        "role_actions_removed": 3,
+        "actions_removed": ["audit:read", "health:read", "health:write"],
+    }
+    assert audit.target_id == f"role:{ROLE}"
+    assert audit.actor_subject == ADMIN
+    assert audit.actor_user_id == _admin(db).id
+    assert audit.success is True
+
+
+def test_audit_of_a_role_without_actions_counts_zero(db, service):
+    _add_role(db)
+
+    exc, _ = _call(db, service)
+
+    assert exc is None
+    (audit,) = _delete_audits(db)
+    assert audit.result["role_actions_removed"] == 0
+    assert audit.result["actions_removed"] == []
+
+
+def test_audit_lists_only_the_deleted_roles_actions(db, service):
+    _add_role(db, actions=["health:read"])
+    _add_role(db, name="other:role", actions=["health:read", "health:write"])
+
+    exc, _ = _call(db, service)
+
+    assert exc is None
+    (audit,) = _delete_audits(db)
+    assert audit.result["role_actions_removed"] == 1
+    assert audit.result["actions_removed"] == ["health:read"]
+
+
+def test_audit_carries_no_subject_of_who_was_granted_the_actions(db, service):
+    # role_actions.granted_by points at a user: the audit lists action names only.
+    role = _add_role(db)
+    db.add(Action(name="health:read", description="Synthetic action"))
+    db.commit()
+    service.assign_action_to_role(db, ROLE, "health:read", _admin(db))
+    assert db.query(RoleAction).filter(RoleAction.role_id == role.id).one().granted_by
+
+    exc, _ = _call(db, service)
+
+    assert exc is None
+    (audit,) = _delete_audits(db)
+    assert ADMIN not in str(audit.result)
+    assert set(audit.result) == {
+        "role_id",
+        "group_roles_removed",
+        "role_actions_removed",
+        "actions_removed",
+    }
+
+
+def test_audit_counts_the_groups_and_the_actions_apart(db, service):
+    # A role in a group is refused (409) by the router; the service still drops the
+    # group link and reports both counts when called directly.
+    role = _add_role(db, actions=["health:read", "health:write"])
+    group = Group(name="eng:backend")
+    db.add(group)
+    db.flush()
+    db.add(GroupRole(group_id=group.id, role_id=role.id))
+    db.commit()
+
+    assert service.delete_role(db, ROLE, deleted_by=_admin(db)) is True
+
+    (audit,) = _delete_audits(db)
+    assert audit.result["group_roles_removed"] == 1
+    assert audit.result["role_actions_removed"] == 2
+    assert audit.result["actions_removed"] == ["health:read", "health:write"]
+
+
 def test_deleting_twice_answers_404_the_second_time(db, service):
     _add_role(db, actions=["health:read"])
 
