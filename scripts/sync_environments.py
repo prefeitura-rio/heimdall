@@ -2,8 +2,16 @@
 """
 Environment Synchronization Script for Heimdall Admin Service
 
-Replicates all configuration (actions, roles, mappings, groups, memberships)
-from a source environment to a target environment, ensuring they are identical.
+Replicates the configuration (actions, roles, mappings, groups and their
+assignments) from a source environment to a target environment, so that both
+have the same entities and assignments.
+
+The script only calls routes the Heimdall admin API has. The API cannot change
+the description of a role or of a group, so when it differs between the
+environments the script reports a warning ("not synced") and leaves it as it is;
+that does not count as an error. A role that exists only in the target is deleted
+at the end, after the groups sync, because the API refuses (409) to delete a role
+that is still assigned to a group or directly to a user.
 
 Features:
 - Idempotent: Safe to run multiple times
@@ -81,6 +89,7 @@ class SyncStats:
     groups_created: int = 0
     groups_updated: int = 0
     groups_deleted: int = 0
+    unsupported: int = 0  # descriptions the API has no route to update (not errors)
     errors: int = 0
 
     def total_changes(self) -> int:
@@ -149,6 +158,16 @@ class SyncStats:
             f"[bold red]{self.actions_deleted + self.roles_deleted + self.mappings_deleted + self.groups_deleted}[/bold red]",
             f"[bold]{self.total_changes()}[/bold]",
         )
+
+        if self.unsupported > 0:
+            table.add_section()
+            table.add_row(
+                "[bold yellow]UNSUPPORTED[/bold yellow]",
+                "",
+                "",
+                "",
+                f"[bold yellow]{self.unsupported}[/bold yellow]",
+            )
 
         if self.errors > 0:
             table.add_section()
@@ -307,14 +326,9 @@ class HeimdallClient:
 
         return self._request("POST", "/api/v1/roles/", json=data)
 
-    def update_role(self, role_id: int, description: str | None) -> dict[str, Any]:
-        """Update a role."""
-        data = {"description": description}
-        return self._request("PUT", f"/api/v1/roles/{role_id}", json=data)
-
-    def delete_role(self, role_id: int) -> None:
-        """Delete a role."""
-        self._request("DELETE", f"/api/v1/roles/{role_id}")
+    def delete_role(self, role_name: str) -> None:
+        """Delete a role (the route takes the role name, not its id)."""
+        self._request("DELETE", f"/api/v1/roles/{role_name}")
 
     def assign_action_to_role(self, role_name: str, action_name: str) -> None:
         """Assign an action to a role."""
@@ -374,11 +388,6 @@ class HeimdallClient:
             data["description"] = description
 
         return self._request("POST", "/api/v1/groups/", json=data)
-
-    def update_group(self, group_id: int, description: str | None) -> dict[str, Any]:
-        """Update a group."""
-        data = {"description": description}
-        return self._request("PUT", f"/api/v1/groups/{group_id}", json=data)
 
     def delete_group(self, group_name: str) -> None:
         """Delete a group."""
@@ -485,6 +494,8 @@ class EnvironmentSynchronizer:
         self.checkpoint_file = checkpoint_file or Path("sync_checkpoint.json")
         self.stats = SyncStats()
         self.checkpoint: dict[str, Any] = {}
+        # Roles only the target has: deleted by delete_extra_roles(), after the groups
+        self.extra_roles: list[str] = []
 
     def create_progress(self) -> Progress:
         """Create a rich progress bar."""
@@ -519,6 +530,14 @@ class EnvironmentSynchronizer:
         """Clear checkpoint file."""
         if self.checkpoint_file.exists():
             self.checkpoint_file.unlink()
+
+    def report_unsupported_description(self, kind: str, name: str) -> None:
+        """Warn that a description differs and cannot be synced (no API route)."""
+        print(
+            f"  [WARN] {kind} '{name}' description differs, not synced: "
+            f"the API has no route to update a {kind.lower()} description"
+        )
+        self.stats.unsupported += 1
 
     def sync_actions(self):
         """Sync actions from source to target."""
@@ -700,34 +719,13 @@ class EnvironmentSynchronizer:
                 target_role = target_roles[name]
                 role_id_map[source_role["id"]] = target_role["id"]
 
-                # Update if description changed
+                # The API has no route to update a role description
                 if source_role.get("description") != target_role.get("description"):
-                    print(f"  [UPDATE] Role '{name}' description")
-                    if not self.dry_run:
-                        try:
-                            self.target.update_role(
-                                target_role["id"], source_role.get("description")
-                            )
-                            self.stats.roles_updated += 1
-                        except Exception as e:
-                            print(f"    ERROR: {e}")
-                            self.stats.errors += 1
-                    else:
-                        self.stats.roles_updated += 1
+                    self.report_unsupported_description("Role", name)
 
-        # Delete extra roles
-        for name, target_role in target_roles.items():
-            if name not in source_roles:
-                print(f"  [DELETE] Role '{name}'")
-                if not self.dry_run:
-                    try:
-                        self.target.delete_role(target_role["id"])
-                        self.stats.roles_deleted += 1
-                    except Exception as e:
-                        print(f"    ERROR: {e}")
-                        self.stats.errors += 1
-                else:
-                    self.stats.roles_deleted += 1
+        # Roles only the target has are deleted after the groups sync (see
+        # delete_extra_roles): until then groups may still hold them
+        self.extra_roles = [name for name in target_roles if name not in source_roles]
 
         # Sync role-action assignments
         print("\nSyncing role-action assignments...")
@@ -948,20 +946,9 @@ class EnvironmentSynchronizer:
                 target_group = target_groups[name]
                 group_id_map[source_group["id"]] = target_group["id"]
 
-                # Update if description changed
+                # The API has no route to update a group description
                 if source_group.get("description") != target_group.get("description"):
-                    print(f"  [UPDATE] Group '{name}' description")
-                    if not self.dry_run:
-                        try:
-                            self.target.update_group(
-                                target_group["id"], source_group.get("description")
-                            )
-                            self.stats.groups_updated += 1
-                        except Exception as e:
-                            print(f"    ERROR: {e}")
-                            self.stats.errors += 1
-                    else:
-                        self.stats.groups_updated += 1
+                    self.report_unsupported_description("Group", name)
 
         # Delete extra groups
         for name, target_group in target_groups.items():
@@ -1013,6 +1000,36 @@ class EnvironmentSynchronizer:
 
         # Save checkpoint
         self.save_checkpoint("groups", {"group_id_map": group_id_map})
+
+    def delete_extra_roles(self):
+        """Delete the roles that exist only in the target.
+
+        Runs after sync_groups: DELETE /roles/{role_name} answers 409 for a role
+        that is still assigned to a group, and the groups sync is what takes the
+        roles off the target groups (or deletes the groups). A role still assigned
+        directly to a user also answers 409: it is reported as an error and kept.
+        """
+        print("\n" + "=" * 60)
+        print("DELETING ROLES ONLY IN TARGET")
+        print("=" * 60)
+
+        if not self.extra_roles:
+            print("  No roles to delete")
+
+        for name in self.extra_roles:
+            print(f"  [DELETE] Role '{name}'")
+            if not self.dry_run:
+                try:
+                    self.target.delete_role(name)
+                    self.stats.roles_deleted += 1
+                except Exception as e:
+                    print(f"    ERROR: {e}")
+                    self.stats.errors += 1
+            else:
+                self.stats.roles_deleted += 1
+
+        # Save checkpoint
+        self.save_checkpoint("extra_roles", {"extra_roles": self.extra_roles})
 
     def run_healthcheck(self) -> bool:
         """
@@ -1159,6 +1176,7 @@ class EnvironmentSynchronizer:
             role_id_map = self.sync_roles(action_id_map)
             self.sync_mappings()
             self.sync_groups(role_id_map)
+            self.delete_extra_roles()
 
             # Clear checkpoint on success
             if not self.dry_run:
