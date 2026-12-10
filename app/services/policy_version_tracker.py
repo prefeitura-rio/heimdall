@@ -5,12 +5,17 @@ Simple and efficient policy change detection using a version counter.
 Much more performant than hash-based approach.
 """
 
+import logging
 import uuid
 
+from opentelemetry.trace import Status, StatusCode
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.logging_config import get_structured_logger
 from app.services.base import BaseService
+
+logger = get_structured_logger(__name__)
 
 
 class PolicyVersionTracker(BaseService):
@@ -54,7 +59,13 @@ class PolicyVersionTracker(BaseService):
                 return fallback_version
 
     def _set_version(self, db: Session, version: str) -> bool:
-        """Set the current policy version in the database."""
+        """
+        Set the current policy version in the database.
+
+        Returns True only once the version is committed. A failure rolls the
+        session back, is logged (exception type only: the driver message can
+        quote a key value, and never the version) and returns False.
+        """
         try:
             # Use UPSERT to set the version
             db.execute(
@@ -68,34 +79,52 @@ class PolicyVersionTracker(BaseService):
             )
             db.commit()
             return True
-        except Exception:
+        except Exception as e:
+            # Log before the rollback: it can fail too, when the connection is gone.
+            logger.log_operation(
+                level=logging.ERROR,
+                message="Failed to store the policy version",
+                operation="policy_version_set_failed",
+                extra_fields={"exception_type": type(e).__name__},
+            )
             db.rollback()
             return False
 
-    def increment_version(self, db: Session) -> str:
+    def increment_version(self, db: Session) -> str | None:
         """
         Increment the policy version to indicate changes.
         This should be called whenever policy-relevant data changes.
+
+        Returns the new version once it is stored, or None when it could not be
+        stored: the version a caller never stored must not look like a bump.
         """
         with self.trace_operation("increment_version") as span:
             try:
                 new_version = str(uuid.uuid4())
                 success = self._set_version(db, new_version)
 
-                span.set_attribute("new_version", new_version[:8])
                 span.set_attribute("increment_successful", success)
 
-                if success:
-                    logger = getattr(self, 'logger', None)
-                    if logger:
-                        logger.info(f"Policy version incremented to {new_version[:8]}")
+                if not success:
+                    span.set_status(
+                        Status(StatusCode.ERROR, "policy version not stored")
+                    )
+                    return None
 
+                span.set_attribute("new_version", new_version[:8])
                 return new_version
 
             except Exception as e:
                 span.record_exception(e)
-                # Return unique version even on error
-                return str(uuid.uuid4())
+                span.set_attribute("increment_successful", False)
+                span.set_status(Status(StatusCode.ERROR, "policy version not stored"))
+                logger.log_operation(
+                    level=logging.ERROR,
+                    message="Failed to increment the policy version",
+                    operation="policy_version_increment_failed",
+                    extra_fields={"exception_type": type(e).__name__},
+                )
+                return None
 
     def has_version_changed(self, db: Session, last_known_version: str | None) -> bool:
         """
