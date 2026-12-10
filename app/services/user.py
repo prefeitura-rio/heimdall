@@ -12,6 +12,7 @@ from app.logging_config import get_structured_logger
 from app.models import Role, User, UserRole
 from app.services.base import BaseService
 from app.services.cache import CacheService
+from app.services.policy_invalidator import invalidate_policy_version
 from app.settings import settings
 
 logger = get_structured_logger(__name__)
@@ -172,6 +173,13 @@ class UserService(BaseService):
 
             db.commit()
 
+            # The superadmin role feeds the user's Cerbos principal policy, which is
+            # only reconciled when the policy version changes (DEV-1127). Bump it
+            # after the commit, and only here, where the role really changed: this
+            # path runs on every authenticated request.
+            invalidate_policy_version(db)
+            span.set_attribute("user.policy_version_invalidated", True)
+
             span.set_attribute("user.assigned_superadmin", True)
             span.set_attribute("user.superadmin_role_id", superadmin_role.id)
 
@@ -250,6 +258,13 @@ class UserService(BaseService):
                 span.set_attribute("user.cache_invalidated", True)
 
                 db.commit()
+
+                # Revoking the role must also revoke the wildcard principal policy
+                # in Cerbos: bump the policy version after the commit so the next
+                # reconciliation rebuilds it (DEV-1127).
+                invalidate_policy_version(db)
+                span.set_attribute("user.policy_version_invalidated", True)
+
                 span.set_attribute("user.removed_superadmin", True)
 
                 logger.logger.warning(

@@ -171,7 +171,7 @@ The Admin Service verifies the JWT, automatically creates user entries, and call
 
 **Note:** Users are automatically created when they access any endpoint with a valid JWT. No manual import is needed. The user's subject (CPF) is extracted from the JWT `preferred_username` field, and display_name from the `name` field.
 
-**Automatic Role Assignment:** Users with the Keycloak client role "heimdall-admin" (found in `resource_access.<client_id>.roles`) are automatically granted the "superadmin" role in the system. This provides administrative privileges without manual role assignment.
+**Automatic Role Assignment:** Users with the Keycloak client role "heimdall-admin" (found in `resource_access.<client_id>.roles`) are automatically granted the "superadmin" role in the system. This provides administrative privileges without manual role assignment. The role leaves with the client role: the next authenticated request without it removes the direct "superadmin" role. Granting or revoking it bumps the policy version (after the commit, only when the role really changed), so the reconciliation rebuilds the user's Cerbos principal policy.
 
 #### GET /users/{subject}
 
