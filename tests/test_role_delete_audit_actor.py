@@ -29,6 +29,9 @@ def _db_with_role(role):
     query = db.query.return_value.filter.return_value
     query.first.return_value = role
     query.count.return_value = 2
+    # db.query(Action.name).join(...).filter(...).order_by(...).all(): the role's actions
+    actions = db.query.return_value.join.return_value.filter.return_value.order_by
+    actions.return_value.all.return_value = [("health:read",), ("health:write",)]
     return db
 
 
@@ -49,7 +52,12 @@ def test_service_audits_the_deleting_admin_as_actor():
     assert kwargs["actor_user_id"] == 42
     assert kwargs["operation"] == "delete"
     assert kwargs["role_name"] == "data_analyst:read"
-    assert kwargs["result"] == {"role_id": 9, "group_roles_removed": 2}
+    assert kwargs["result"] == {
+        "role_id": 9,
+        "group_roles_removed": 2,
+        "role_actions_removed": 2,
+        "actions_removed": ["health:read", "health:write"],
+    }
     assert kwargs["success"] is True
 
 

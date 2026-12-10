@@ -485,7 +485,8 @@ class RoleService(BaseService):
     def delete_role(self, db: Session, role_name: str, deleted_by: User) -> bool:
         """
         Delete a role from the system.
-        Also removes the role from all groups and its action permissions.
+        Also removes the role from all groups and its action permissions; the audit
+        entry lists the removed permissions (role_actions_removed, actions_removed).
         A role still assigned directly to users (user_roles) is not deleted:
         RoleAssignedToUsersError is raised before any row is changed.
         The deletion is audited with deleted_by as the actor.
@@ -506,6 +507,18 @@ class RoleService(BaseService):
                     span.set_attribute("role.user_assignments", user_assignments)
                     raise RoleAssignedToUsersError(role_name, user_assignments)
 
+                # The role_actions leave with the role (cascade on Role.role_actions).
+                # Read their action names first: the audit entry is the only record of
+                # what the role used to grant. Names only, never who granted them.
+                removed_action_names = [
+                    name
+                    for (name,) in db.query(Action.name)
+                    .join(RoleAction, RoleAction.action_id == Action.id)
+                    .filter(RoleAction.role_id == role.id)
+                    .order_by(Action.name)
+                    .all()
+                ]
+
                 # Remove role from all groups (cascade should handle this)
                 group_roles_count = db.query(GroupRole).filter(GroupRole.role_id == role.id).count()
                 db.query(GroupRole).filter(GroupRole.role_id == role.id).delete()
@@ -515,6 +528,7 @@ class RoleService(BaseService):
                 db.commit()
 
                 span.set_attribute("group_roles.removed", group_roles_count)
+                span.set_attribute("role_actions.removed", len(removed_action_names))
                 span.set_attribute("role.deleted", True)
 
                 # Log audit event
@@ -525,7 +539,9 @@ class RoleService(BaseService):
                     actor_subject=deleted_by.subject,
                     result={
                         "role_id": role.id,
-                        "group_roles_removed": group_roles_count
+                        "group_roles_removed": group_roles_count,
+                        "role_actions_removed": len(removed_action_names),
+                        "actions_removed": removed_action_names,
                     },
                     success=True,
                     actor_user_id=deleted_by.id,
