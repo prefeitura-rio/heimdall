@@ -68,8 +68,13 @@ class Role(Base):
     user_roles: Mapped[list["UserRole"]] = relationship(
         "UserRole", back_populates="role"
     )
+    # Deleting a role deletes its grants. Without the delete cascade the ORM tries to
+    # blank out role_actions.role_id (part of the primary key) and fails before the
+    # ON DELETE CASCADE of the foreign key can act.
     role_actions: Mapped[list["RoleAction"]] = relationship(
-        "RoleAction", back_populates="role"
+        "RoleAction",
+        back_populates="role",
+        cascade="save-update, merge, delete",
     )
 
 

@@ -50,6 +50,22 @@ class GroupNotFoundError(Exception):
         super().__init__(f"Group '{group_name}' not found")
 
 
+class RoleAssignedToUsersError(Exception):
+    """
+    Exception raised when a role cannot be deleted because it is still assigned
+    directly to users (user_roles). Should result in HTTP 409 Conflict response,
+    like a role that is still assigned to groups.
+    """
+
+    def __init__(self, role_name: str, user_count: int):
+        self.role_name = role_name
+        self.user_count = user_count
+        super().__init__(
+            f"Cannot delete role '{role_name}': still assigned directly to "
+            f"{user_count} user(s)"
+        )
+
+
 class ActionNotFoundError(ValueError):
     """
     Exception raised when a mapping references an action that does not exist.

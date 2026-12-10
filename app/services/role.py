@@ -6,7 +6,7 @@ Implements role management operations with Cerbos policy synchronization.
 from opentelemetry import trace
 from sqlalchemy.orm import Session
 
-from app.exceptions import GroupNotFoundError
+from app.exceptions import GroupNotFoundError, RoleAssignedToUsersError
 from app.models import Action, Group, GroupRole, Role, RoleAction, User
 from app.services.audit import AuditService
 from app.services.base import BaseService
@@ -485,7 +485,9 @@ class RoleService(BaseService):
     def delete_role(self, db: Session, role_name: str, deleted_by: User) -> bool:
         """
         Delete a role from the system.
-        Also removes the role from all groups and user assignments.
+        Also removes the role from all groups and its action permissions.
+        A role still assigned directly to users (user_roles) is not deleted:
+        RoleAssignedToUsersError is raised before any row is changed.
         The deletion is audited with deleted_by as the actor.
         """
         with self.trace_operation("delete_role", {"role_name": role_name}) as span:
@@ -498,6 +500,11 @@ class RoleService(BaseService):
 
                 span.set_attribute("role.found", True)
                 span.set_attribute("role.id", role.id)
+
+                user_assignments = len(role.user_roles)
+                if user_assignments:
+                    span.set_attribute("role.user_assignments", user_assignments)
+                    raise RoleAssignedToUsersError(role_name, user_assignments)
 
                 # Remove role from all groups (cascade should handle this)
                 group_roles_count = db.query(GroupRole).filter(GroupRole.role_id == role.id).count()
@@ -525,6 +532,10 @@ class RoleService(BaseService):
                 )
 
                 return True
+
+            except RoleAssignedToUsersError:
+                db.rollback()
+                raise
 
             except Exception as e:
                 db.rollback()
