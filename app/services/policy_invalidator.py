@@ -16,6 +16,7 @@ def invalidate_policy_version(db: Session) -> None:
 
     This should be called whenever any policy-relevant data changes:
     - User operations (create, delete)
+    - Superadmin role granted or revoked from the Keycloak client role (JWT)
     - Group operations (create, delete)
     - Role operations (create, delete)
     - Action operations (create, delete)
